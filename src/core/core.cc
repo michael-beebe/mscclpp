@@ -90,7 +90,10 @@ const TransportFlags AllRDMATransports = Transport::RDMA0 | Transport::RDMA1 | T
 // Retain the legacy data symbol for binary compatibility, without a public source alias.
 extern const TransportFlags AllIBTransports = AllRDMATransports;
 
-const TransportFlags AllTransports = AllRDMATransports | Transport::CudaIpc | Transport::Ethernet;
+const TransportFlags AllMRCTransports = Transport::MRC0 | Transport::MRC1 | Transport::MRC2 | Transport::MRC3 |
+                                        Transport::MRC4 | Transport::MRC5 | Transport::MRC6 | Transport::MRC7;
+
+const TransportFlags AllTransports = AllRDMATransports | AllMRCTransports | Transport::CudaIpc | Transport::Ethernet;
 
 std::ostream& operator<<(std::ostream& os, const TransportFlags& transportFlags) {
   os << '{';
@@ -106,8 +109,9 @@ std::ostream& operator<<(std::ostream& os, const TransportFlags& transportFlags)
 }
 
 std::ostream& operator<<(std::ostream& os, const Transport& transport) {
-  static const std::string TransportNames[] = {"UNK",   "IPC",   "RDMA0", "RDMA1", "RDMA2", "RDMA3",
-                                               "RDMA4", "RDMA5", "RDMA6", "RDMA7", "ETH",   "NUM"};
+  static const std::string TransportNames[] = {"UNK",   "IPC",   "RDMA0", "RDMA1", "RDMA2", "RDMA3", "RDMA4",
+                                               "RDMA5", "RDMA6", "RDMA7", "ETH",   "MRC0",  "MRC1",  "MRC2",
+                                               "MRC3",  "MRC4",  "MRC5",  "MRC6",  "MRC7",  "NUM"};
   os << TransportNames[static_cast<size_t>(transport)];
   return os;
 }
