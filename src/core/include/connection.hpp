@@ -42,11 +42,11 @@ class BaseConnection {
 
   /// Start signal forwarding to the given memory address.
   /// Called by the semaphore to specify where incoming signals should be written.
-  /// @param mem Shared pointer to the GPU memory for the signal token.
+  /// @param mem Owning pointer to the local CPU or GPU signal token.
   virtual void startSignalForwarding(std::shared_ptr<uint64_t> /*mem*/) {}
 
-  /// Stop signal forwarding and release associated resources.
-  virtual void stopSignalForwarding() {}
+  /// Stop forwarding only if the caller still owns the active destination.
+  virtual void stopSignalForwarding(const uint64_t* /*target*/) {}
 
   /// Whether this connection uses signal forwarding (e.g., IB host-no-atomic mode).
   /// When true, the semaphore must allocate a separate inboundToken_ for the recv thread to write to.

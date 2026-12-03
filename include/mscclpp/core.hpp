@@ -30,7 +30,7 @@ std::string version();
 class Bootstrap {
  public:
   /// Constructor.
-  Bootstrap(){};
+  Bootstrap() {};
 
   /// Destructor.
   virtual ~Bootstrap() = default;
@@ -775,6 +775,10 @@ class Semaphore {
   /// Get the remote memory associated with this semaphore.
   /// @return A reference to the remote registered memory.
   const RegisteredMemory& remoteMemory() const;
+
+ private:
+  friend class Host2HostSemaphore;
+  std::shared_ptr<uint64_t> localToken() const;
 
  protected:
   struct Impl;

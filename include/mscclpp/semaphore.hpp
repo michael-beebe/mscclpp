@@ -20,6 +20,8 @@ class Host2DeviceSemaphore {
   detail::UniqueGpuPtr<uint64_t> expectedInboundToken_;
   std::unique_ptr<uint64_t> outboundToken_;
 
+  void stopForwarding();
+
  public:
   /// Constructor.
   /// @param semaphore
@@ -37,7 +39,7 @@ class Host2DeviceSemaphore {
   Host2DeviceSemaphore(Host2DeviceSemaphore&&) noexcept = default;
 
   /// Move assignment operator.
-  Host2DeviceSemaphore& operator=(Host2DeviceSemaphore&&) noexcept = default;
+  Host2DeviceSemaphore& operator=(Host2DeviceSemaphore&&) noexcept;
 
   /// Returns the connection.
   /// @return The connection associated with this semaphore.
@@ -60,6 +62,8 @@ class Host2HostSemaphore {
   std::unique_ptr<uint64_t> expectedInboundToken_;
   std::unique_ptr<uint64_t> outboundToken_;
 
+  void stopForwarding();
+
  public:
   /// Constructor.
   /// @param semaphore
@@ -70,6 +74,15 @@ class Host2HostSemaphore {
   /// @param connection The connection associated with this semaphore. Transport::CudaIpc is not allowed for
   /// Host2HostSemaphore.
   Host2HostSemaphore(Communicator& communicator, const Connection& connection);
+
+  /// Detach this semaphore's forwarding worker before releasing its token.
+  ~Host2HostSemaphore();
+
+  /// Move constructor.
+  Host2HostSemaphore(Host2HostSemaphore&&) noexcept = default;
+
+  /// Move assignment operator.
+  Host2HostSemaphore& operator=(Host2HostSemaphore&&) noexcept;
 
   /// Returns the connection.
   /// @return The connection associated with this semaphore.

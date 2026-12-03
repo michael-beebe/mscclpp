@@ -816,7 +816,7 @@ class IBConnection : public BaseConnection {
   // For write-with-imm mode (HostNoAtomic): uses RDMA write-with-imm to signal
   // instead of atomic operations, with a host thread forwarding to GPU for memory consistency.
   bool ibNoAtomic_;
-  bool gdrSignalForwarding_;  // ibNoAtomic_ && gdrEnabled() — decided once at construction
+  bool gdrSignalForwarding_;  // CUDA GPU destination in HostNoAtomic mode
   std::thread recvThread_;
   std::atomic<bool> stopRecvThread_;
   std::atomic<bool> recvThreadError_;  // Set by recv thread on fatal error
@@ -828,8 +828,9 @@ class IBConnection : public BaseConnection {
   // - Receiver: CPU recv thread polls recv CQ for WRITE_WITH_IMM completions (CQE), reads
   //   the lower 32 bits from imm_data, reconstructs the full 64-bit token using wrap-around
   //   detection (monotonically increasing tokens: if lower 32 bits decrease, the upper half
-  //   incremented), then writes it to signalAddr_ via atomicStore through GDRCopy BAR1.
-  uint64_t signalAddr_;
+  //   incremented), then publishes it to the bound CPU or GPU token.
+  std::mutex forwardingMutex_;  // Serialize binding and teardown, never held by the receive thread.
+  std::shared_ptr<uint64_t> signalToken_;
 
   std::unique_ptr<GdrMap> signalGdrMap_;
 
@@ -841,11 +842,11 @@ class IBConnection : public BaseConnection {
 
   /// Start signal forwarding to the given memory address.
   /// Must be called before the remote sends any updateAndSync in HostNoAtomic mode.
-  /// @param mem Shared pointer to the GPU memory for the signal token.
+  /// @param mem Owning pointer to the local signal token.
   void startSignalForwarding(std::shared_ptr<uint64_t> mem) override;
 
   /// Stop signal forwarding and release associated resources.
-  void stopSignalForwarding() override;
+  void stopSignalForwarding(const uint64_t* target) override;
 
   bool isSignalForwarding() const override;
 
@@ -1033,14 +1034,13 @@ void IBConnection::recvThreadFunc() {
 
       // Forward the token to the semaphore's inbound token address via atomicStore
       // through the GDRCopy BAR1 mapping. The GPU reads with system-scope acquire.
-      if (signalAddr_ != 0) {
-        if (signalGdrMap_ && signalGdrMap_->valid()) {
-          atomicStore(signalGdrMap_->hostPtr(), newValueHost, memoryOrderRelaxed);
-        } else {
-          // For HIP/ROCm.
-          // NOTE: may need a fix in the future to ensure BAR1 mapping.
-          *reinterpret_cast<volatile uint64_t*>(signalAddr_) = newValueHost;
-        }
+      if (signalGdrMap_) {
+        atomicStore(signalGdrMap_->hostPtr(), newValueHost, memoryOrderRelaxed);
+      } else if (localGpuDeviceId_ < 0) {
+        atomicStore(signalToken_.get(), newValueHost, memoryOrderRelease);
+      } else {
+        // HIP/ROCm uncached device allocation.
+        *static_cast<volatile uint64_t*>(signalToken_.get()) = newValueHost;
       }
 
       // Post another recv for future messages
@@ -1060,8 +1060,7 @@ IBConnection::IBConnection(std::shared_ptr<Context> context, const Endpoint& loc
       gdrSignalForwarding_(false),
       stopRecvThread_(false),
       recvThreadError_(false),
-      localGpuDeviceId_(localEndpoint.device().id),
-      signalAddr_(0) {
+      localGpuDeviceId_(localEndpoint.device().type == DeviceType::GPU ? localEndpoint.device().id : -1) {
   const auto& localIbEndpoint = getIbEndpoint(*getImpl(localEndpoint).rdmaEndpoint_);
   const auto& remoteIbEndpoint = getIbEndpoint(*getImpl(remoteEndpoint).rdmaEndpoint_);
   ibNoAtomic_ = localIbEndpoint.noAtomic();
@@ -1075,11 +1074,11 @@ IBConnection::IBConnection(std::shared_ptr<Context> context, const Endpoint& loc
   if (ibNoAtomic_) {
 #if defined(MSCCLPP_USE_CUDA)
     // On CUDA, HostNoAtomic requires GDRCopy for CPU→GPU signal forwarding through BAR1.
-    if (!gdrEnabled()) {
+    gdrSignalForwarding_ = localGpuDeviceId_ >= 0;
+    if (gdrSignalForwarding_ && !gdrEnabled()) {
       THROW(CONN, Error, ErrorCode::InvalidUsage,
             "IB host-no-atomic mode on CUDA requires GDRCopy: ", gdrStatusMessage());
     }
-    gdrSignalForwarding_ = true;
 #endif  // defined(MSCCLPP_USE_CUDA)
 
     // On platforms with a CPU-GPU bridge that reorders posted writes (e.g., Grace/GB200
@@ -1121,7 +1120,7 @@ IBConnection::IBConnection(std::shared_ptr<Context> context, const Endpoint& loc
   }
 }
 
-IBConnection::~IBConnection() { stopSignalForwarding(); }
+IBConnection::~IBConnection() { stopSignalForwarding(nullptr); }
 
 Transport IBConnection::transport() const { return transport_; }
 
@@ -1130,32 +1129,39 @@ Transport IBConnection::remoteTransport() const { return remoteTransport_; }
 bool IBConnection::isSignalForwarding() const { return ibNoAtomic_; }
 
 void IBConnection::startSignalForwarding(std::shared_ptr<uint64_t> mem) {
-  // Set up the forwarding destination and GdrMap, then start the recv thread.
-  // Order: set address → create GdrMap → start thread.
-  signalAddr_ = reinterpret_cast<uint64_t>(mem.get());
-  if (gdrSignalForwarding_) {
-    signalGdrMap_ = std::make_unique<GdrMap>(std::move(mem), localGpuDeviceId_);
+  std::lock_guard<std::mutex> lock(forwardingMutex_);
+  if (!ibNoAtomic_ || !mem || signalToken_) {
+    THROW(CONN, Error, ErrorCode::InvalidUsage,
+          "Signal forwarding requires a token and an unbound HostNoAtomic connection");
   }
-  if (ibNoAtomic_) {
+  if (recvThreadError_.load(std::memory_order_acquire)) {
+    THROW(CONN, Error, ErrorCode::SystemError, "Cannot restart failed IB signal forwarding: ", recvThreadErrorMsg_);
+  }
+  if (gdrSignalForwarding_) {
+    auto mapping = std::make_unique<GdrMap>(mem, localGpuDeviceId_);
+    if (!mapping->valid())
+      THROW(CONN, Error, ErrorCode::InvalidUsage, "Signal forwarding requires a valid GDR mapping");
+    signalGdrMap_ = std::move(mapping);
+  }
+  signalToken_ = std::move(mem);
+  try {
     stopRecvThread_.store(false, std::memory_order_relaxed);
     recvThread_ = std::thread([this]() { this->recvThreadFunc(); });
+  } catch (...) {
+    signalGdrMap_.reset();
+    signalToken_.reset();
+    throw;
   }
-  INFO(CONN, "IBConnection startSignalForwarding: ", (void*)signalAddr_);
+  INFO(CONN, "IBConnection startSignalForwarding: ", (void*)signalToken_.get());
 }
 
-void IBConnection::stopSignalForwarding() {
-  // Stop the recv thread, then tear down GdrMap and address.
-  // Order: stop thread → destroy GdrMap → clear address.
-  if (ibNoAtomic_) {
-    stopRecvThread_.store(true, std::memory_order_relaxed);
-    if (recvThread_.joinable()) {
-      recvThread_.join();
-    }
-  }
-  if (gdrSignalForwarding_) {
-    signalGdrMap_.reset();
-  }
-  signalAddr_ = 0;
+void IBConnection::stopSignalForwarding(const uint64_t* target) {
+  std::lock_guard<std::mutex> lock(forwardingMutex_);
+  if (!signalToken_ || (target && target != signalToken_.get())) return;
+  stopRecvThread_.store(true, std::memory_order_relaxed);
+  if (recvThread_.joinable()) recvThread_.join();
+  signalGdrMap_.reset();
+  signalToken_.reset();
   INFO(CONN, "IBConnection stopSignalForwarding");
 }
 

@@ -6,6 +6,7 @@
 #include <array>
 #include <cstring>
 #include <mscclpp/core.hpp>
+#include <mscclpp/semaphore.hpp>
 #include <sstream>
 
 #include "../framework.hpp"
@@ -61,6 +62,107 @@ class OpaqueRdmaProvider : public mscclpp::RdmaProvider {
 };
 
 }  // namespace
+
+namespace {
+
+// Exercise the semaphore's ownership handoff without starting a NIC worker.
+class ForwardingTestConnection : public mscclpp::BaseConnection {
+ public:
+  using BaseConnection::BaseConnection;
+  bool isSignalForwarding() const override { return true; }
+  void startSignalForwarding(std::shared_ptr<uint64_t> mem) override {
+    if (target) throw mscclpp::Error("Already bound", mscclpp::ErrorCode::InvalidUsage);
+    target = std::move(mem);
+  }
+  void stopSignalForwarding(const uint64_t* expected) override {
+    ASSERT_EQ(expected, target.get());
+    target.reset();
+  }
+  mscclpp::Transport transport() const override { return mscclpp::Transport::Ethernet; }
+  mscclpp::Transport remoteTransport() const override { return transport(); }
+  void write(mscclpp::RegisteredMemory, uint64_t, mscclpp::RegisteredMemory, uint64_t, uint64_t) override {}
+  void updateAndSync(mscclpp::RegisteredMemory, uint64_t, uint64_t*, uint64_t) override {}
+  void accumulate(mscclpp::RegisteredMemory, uint64_t, int64_t) override {}
+  void flush(int64_t) override {}
+  std::shared_ptr<uint64_t> target;
+};
+
+mscclpp::Semaphore makeTestSemaphore(const std::shared_ptr<ForwardingTestConnection>& worker) {
+  mscclpp::Connection conn;
+  mscclpp::BaseConnection::getImpl(conn) = worker;
+  mscclpp::SemaphoreStub stub(conn);
+  return {stub, stub};
+}
+
+}  // namespace
+
+TEST(SemaphoreForwardingTest, HostTokenHasOneOwnerGroupAndDetachesOnDestruction) {
+  using namespace mscclpp;
+  auto ctx = Context::create();
+  auto worker =
+      std::make_shared<ForwardingTestConnection>(ctx, ctx->createEndpoint({Transport::Unknown, DeviceType::CPU}));
+  std::weak_ptr<uint64_t> token;
+  {
+    auto sem = makeTestSemaphore(worker);
+    Host2HostSemaphore host(sem);
+    ASSERT_EQ(worker->target.get(), sem.localMemory().data());
+    // Both the stub and the worker must own the same allocation, not two control blocks for the same address.
+    ASSERT_GT(worker->target.use_count(), 1);
+    token = worker->target;
+  }
+  EXPECT_FALSE(worker->target);
+  EXPECT_TRUE(token.expired());
+}
+
+TEST(SemaphoreForwardingTest, HostMoveAndFailedBindPreserveActiveTarget) {
+  using namespace mscclpp;
+  auto ctx = Context::create();
+  auto endpoint = ctx->createEndpoint({Transport::Unknown, DeviceType::CPU});
+  auto first = std::make_shared<ForwardingTestConnection>(ctx, endpoint);
+  auto second = std::make_shared<ForwardingTestConnection>(ctx, endpoint);
+  {
+    Host2HostSemaphore dst(makeTestSemaphore(first));
+    {
+      auto sem = makeTestSemaphore(second);
+      Host2HostSemaphore src(sem);
+      try {
+        Host2HostSemaphore duplicate(sem);
+        FAIL() << "Expected an occupied target to reject a second binding";
+      } catch (const Error& e) {
+        EXPECT_EQ(e.getErrorCode(), ErrorCode::InvalidUsage);
+      }
+      dst = std::move(src);
+      ASSERT_FALSE(first->target);
+      EXPECT_EQ(second->target.get(), sem.localMemory().data());
+    }
+    ASSERT_TRUE(second->target);
+    *second->target = 1;
+    EXPECT_TRUE(dst.poll());
+  }
+  EXPECT_FALSE(second->target);
+  Host2HostSemaphore reused(makeTestSemaphore(second));
+  EXPECT_TRUE(second->target);
+}
+
+TEST(SemaphoreForwardingTest, MoveAssignmentDetachesOnlyTheOldGpuTarget) {
+  using namespace mscclpp;
+  auto ctx = Context::create();
+  auto endpoint = ctx->createEndpoint({Transport::Unknown, DeviceType::GPU});
+  auto first = std::make_shared<ForwardingTestConnection>(ctx, endpoint);
+  auto second = std::make_shared<ForwardingTestConnection>(ctx, endpoint);
+  {
+    Host2DeviceSemaphore dst(makeTestSemaphore(first));
+    {
+      Host2DeviceSemaphore src(makeTestSemaphore(second));
+      auto sourceToken = src.deviceHandle().inboundToken;
+      dst = std::move(src);
+      EXPECT_FALSE(first->target);
+      EXPECT_EQ(dst.deviceHandle().inboundToken, sourceToken);
+    }
+    EXPECT_EQ(second->target.get(), dst.deviceHandle().inboundToken);
+  }
+  EXPECT_FALSE(second->target);
+}
 
 class LocalCommunicatorTest : public ::mscclpp::test::TestCase {
  protected:

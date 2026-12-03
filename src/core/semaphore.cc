@@ -107,6 +107,8 @@ MSCCLPP_API_CPP Connection& Semaphore::connection() { return pimpl_->localStub_.
 
 MSCCLPP_API_CPP const RegisteredMemory& Semaphore::localMemory() const { return pimpl_->localStub_.memory(); }
 
+std::shared_ptr<uint64_t> Semaphore::localToken() const { return pimpl_->localStub_.pimpl_->token_; }
+
 MSCCLPP_API_CPP const RegisteredMemory& Semaphore::remoteMemory() const { return pimpl_->remoteStubMemory_; }
 
 static Semaphore buildSemaphoreFromConnection(Communicator& communicator, const Connection& connection) {
@@ -141,12 +143,23 @@ MSCCLPP_API_CPP Host2DeviceSemaphore::Host2DeviceSemaphore(const Semaphore& sema
 MSCCLPP_API_CPP Host2DeviceSemaphore::Host2DeviceSemaphore(Communicator& communicator, const Connection& connection)
     : Host2DeviceSemaphore(buildSemaphoreFromConnection(communicator, connection)) {}
 
-MSCCLPP_API_CPP Host2DeviceSemaphore::~Host2DeviceSemaphore() {
+void Host2DeviceSemaphore::stopForwarding() {
   if (inboundToken_) {
-    // Clear the connection's signal forwarding destination (and GdrMap)
-    // before inboundToken_ is freed, to avoid use-after-free on the pinned GPU memory.
-    BaseConnection::getImpl(connection())->stopSignalForwarding();
+    BaseConnection::getImpl(connection())->stopSignalForwarding(inboundToken_.get());
   }
+}
+
+MSCCLPP_API_CPP Host2DeviceSemaphore::~Host2DeviceSemaphore() { stopForwarding(); }
+
+MSCCLPP_API_CPP Host2DeviceSemaphore& Host2DeviceSemaphore::operator=(Host2DeviceSemaphore&& other) noexcept {
+  if (this != &other) {
+    stopForwarding();
+    semaphore_ = std::move(other.semaphore_);
+    inboundToken_ = std::move(other.inboundToken_);
+    expectedInboundToken_ = std::move(other.expectedInboundToken_);
+    outboundToken_ = std::move(other.outboundToken_);
+  }
+  return *this;
 }
 
 MSCCLPP_API_CPP Connection& Host2DeviceSemaphore::connection() { return semaphore_.connection(); }
@@ -178,16 +191,31 @@ MSCCLPP_API_CPP Host2HostSemaphore::Host2HostSemaphore(const Semaphore& semaphor
   }
   auto connImpl = BaseConnection::getImpl(connection());
   if (connImpl->isSignalForwarding()) {
-    // Signal forwarding mode: tell the recv thread where to write the incoming token.
-    // Non-owning shared_ptr: Host2HostSemaphore outlives the connection, so the memory stays valid.
-    auto token =
-        std::shared_ptr<uint64_t>(reinterpret_cast<uint64_t*>(semaphore_.localMemory().data()), [](uint64_t*) {});
-    connImpl->startSignalForwarding(std::move(token));
+    // The connection can outlive the semaphore. Retain the allocation, not the stub that owns the connection.
+    connImpl->startSignalForwarding(semaphore_.localToken());
   }
 }
 
 MSCCLPP_API_CPP Host2HostSemaphore::Host2HostSemaphore(Communicator& communicator, const Connection& connection)
     : Host2HostSemaphore(buildSemaphoreFromConnection(communicator, connection)) {}
+
+void Host2HostSemaphore::stopForwarding() {
+  if (!expectedInboundToken_) return;  // Moved-from wrapper has no binding.
+  auto conn = BaseConnection::getImpl(connection());
+  if (conn->isSignalForwarding()) conn->stopSignalForwarding(semaphore_.localToken().get());
+}
+
+MSCCLPP_API_CPP Host2HostSemaphore::~Host2HostSemaphore() { stopForwarding(); }
+
+MSCCLPP_API_CPP Host2HostSemaphore& Host2HostSemaphore::operator=(Host2HostSemaphore&& other) noexcept {
+  if (this != &other) {
+    stopForwarding();
+    semaphore_ = std::move(other.semaphore_);
+    expectedInboundToken_ = std::move(other.expectedInboundToken_);
+    outboundToken_ = std::move(other.outboundToken_);
+  }
+  return *this;
+}
 
 MSCCLPP_API_CPP Connection& Host2HostSemaphore::connection() { return semaphore_.connection(); }
 
