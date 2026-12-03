@@ -14,6 +14,7 @@
 
 #include "../framework.hpp"
 #include "connection.hpp"
+#include "ib.hpp"
 
 namespace {
 template <class Func>
@@ -340,5 +341,131 @@ TEST(ProxyServiceTest, Lifecycle) {
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
       channel.reset();
     }
+  }
+}
+
+namespace {
+
+__global__ void enqueueIbWrites(mscclpp::PortChannelDeviceHandle<> channel, size_t bytesPerWrite, int writes,
+                                bool flush, FlushObservation* observation) {
+  for (int i = 0; i < writes; ++i) {
+    const auto offset = i * bytesPerWrite;
+    observation->fifoPos = channel.fifo_.push(
+        {mscclpp::TriggerPut, channel.dst_, offset, channel.src_, offset, bytesPerWrite, channel.semaphoreId_});
+  }
+  if (flush) {
+    observation->fifoPos = channel.fifo_.push({mscclpp::TriggerFlush, 0, 0, 0, 0, 0, channel.semaphoreId_});
+  }
+}
+
+}  // namespace
+
+class ProxyServiceIbTest : public mscclpp::test::TestCase {
+ protected:
+  static constexpr int Writes = 8;
+  static constexpr size_t BytesPerWrite = 256 * 1024;
+  static constexpr size_t Elements = Writes * BytesPerWrite / sizeof(int);
+  std::shared_ptr<mscclpp::Context> context;
+  mscclpp::Endpoint senderEndpoint, receiverEndpoint;
+  mscclpp::Connection sender, receiver;
+  std::shared_ptr<int> src, dst;
+  mscclpp::RegisteredMemory srcMemory, dstMemory;
+  std::shared_ptr<mscclpp::Host2DeviceSemaphore> semaphore;
+  std::vector<int> expected;
+
+  void SetUp() override {
+    using namespace mscclpp;
+    if (getIBDeviceCount() == 0) SKIP_TEST() << "Requires an IB device";
+    {
+      IbCtx ibContext(getIBDeviceName(Transport::RDMA0));
+      if (!ibContext.supportsRdmaAtomics()) SKIP_TEST() << "Requires IB host mode with RDMA atomics";
+    }
+    MSCCLPP_CUDATHROW(cudaSetDevice(0));
+    context = Context::create();
+    EndpointConfig config(Transport::RDMA0, Device(DeviceType::GPU, 0), /*maxWriteQueueSize=*/64);
+    config.ib.mode = EndpointConfig::Ib::Mode::Host;
+    config.ib.gidIndex = 0;
+    senderEndpoint = context->createEndpoint(config);
+    receiverEndpoint = context->createEndpoint(config);
+    sender = context->connect(senderEndpoint, Endpoint::deserialize(receiverEndpoint.serialize()));
+    receiver = context->connect(receiverEndpoint, Endpoint::deserialize(senderEndpoint.serialize()));
+    src = GpuBuffer<int>(Elements).memory();
+    dst = GpuBuffer<int>(Elements).memory();
+    srcMemory = context->registerMemory(src.get(), Elements * sizeof(int), Transport::RDMA0);
+    dstMemory = context->registerMemory(dst.get(), Elements * sizeof(int), Transport::RDMA0);
+    SemaphoreStub local(sender), remote(receiver);
+    semaphore = std::make_shared<Host2DeviceSemaphore>(Semaphore(local, remote));
+    expected.resize(Elements);
+  }
+
+  mscclpp::PortChannelDeviceHandle<> channel(mscclpp::ProxyService& service) {
+    auto id = service.addSemaphore(semaphore);
+    auto dstId = service.addMemory(mscclpp::RegisteredMemory::deserialize(dstMemory.serialize()));
+    auto srcId = service.addMemory(srcMemory);
+    return service.portChannel(id, dstId, srcId).deviceHandle<mscclpp::PortChannelBackend::Host>();
+  }
+
+  void prepare(int salt) {
+    for (size_t i = 0; i < Elements; ++i) expected[i] = static_cast<int>(i) ^ salt;
+    MSCCLPP_CUDATHROW(cudaMemcpy(src.get(), expected.data(), Elements * sizeof(int), cudaMemcpyHostToDevice));
+    MSCCLPP_CUDATHROW(cudaMemset(dst.get(), 0, Elements * sizeof(int)));
+  }
+
+  void checkTransfer() {
+    // Reusing the source is legal only after stop/flush has drained the real DMA.
+    MSCCLPP_CUDATHROW(cudaMemset(src.get(), 0xcc, Elements * sizeof(int)));
+    std::vector<int> actual(Elements);
+    MSCCLPP_CUDATHROW(cudaMemcpy(actual.data(), dst.get(), Elements * sizeof(int), cudaMemcpyDeviceToHost));
+    EXPECT_TRUE(actual == expected);
+  }
+};
+
+TEST(ProxyServiceIbTest, ShutdownDrainsWritesWithoutFlush) {
+  mscclpp::ProxyService service;
+  auto handle = channel(service);
+  auto observed = mscclpp::detail::gpuCallocHostShared<FlushObservation>();
+  for (int run = 0; run < 2; ++run) {
+    prepare(101 + run);
+    service.startProxy(true);
+    enqueueIbWrites<<<1, 1>>>(handle, BytesPerWrite, Writes, false, observed.get());
+    MSCCLPP_CUDATHROW(cudaGetLastError());
+    MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
+    service.stopProxy();
+    service.stopProxy();
+    EXPECT_EQ(mscclpp::atomicLoad(handle.fifo_.tail, mscclpp::memoryOrderAcquire), observed->fifoPos + 1);
+    EXPECT_EQ(mscclpp::atomicLoad(handle.flushDonePos_, mscclpp::memoryOrderAcquire), uint64_t{0});
+    checkTransfer();
+  }
+}
+
+TEST(ProxyServiceIbTest, CompletionIsScopedToEachProxy) {
+  mscclpp::ProxyService first, second;
+  auto firstHandle = channel(first);
+  auto secondHandle = channel(second);
+  ASSERT_NE(firstHandle.flushDonePos_, secondHandle.flushDonePos_);
+  auto observed = mscclpp::detail::gpuCallocHostShared<FlushObservation>();
+  // Only one proxy drives the shared connection at a time; the QP is not a concurrent-poster API.
+  for (auto* service : {&first, &second}) {
+    auto handle = service == &first ? firstHandle : secondHandle;
+    prepare(service == &first ? 303 : 404);
+    service->startProxy(true);
+    enqueueIbWrites<<<1, 1>>>(handle, BytesPerWrite, Writes, true, observed.get());
+    MSCCLPP_CUDATHROW(cudaGetLastError());
+    MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (mscclpp::atomicLoad(handle.flushDonePos_, mscclpp::memoryOrderAcquire) <= observed->fifoPos &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    EXPECT_EQ(mscclpp::atomicLoad(handle.flushDonePos_, mscclpp::memoryOrderAcquire), observed->fifoPos + 1);
+    service->stopProxy();
+    sampleProxyFlush<<<1, 1>>>(handle, observed.get(), observed->fifoPos);
+    MSCCLPP_CUDATHROW(cudaGetLastError());
+    MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
+    EXPECT_TRUE(observed->flush == mscclpp::detail::ProxyWait::Ready);
+    if (service == &first) {
+      EXPECT_EQ(mscclpp::atomicLoad(secondHandle.flushDonePos_, mscclpp::memoryOrderAcquire), uint64_t{0});
+    }
+    checkTransfer();
   }
 }
