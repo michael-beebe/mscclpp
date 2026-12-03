@@ -33,7 +33,7 @@ class ProxyService : public BaseProxyService {
   /// @param fifoSize Size of the FIFO used by the proxy service (default: DEFAULT_FIFO_SIZE).
   ProxyService(int fifoSize = DEFAULT_FIFO_SIZE);
 
-  /// Destructor. Stops the proxy before releasing the service state.
+  /// Stops the proxy. Terminates the process rather than releasing resources if DMA cannot be drained.
   ~ProxyService() noexcept override;
 
   /// Build and add a semaphore to the proxy service.
@@ -82,7 +82,8 @@ class ProxyService : public BaseProxyService {
   /// @param blocking Whether to block until the proxy thread has started (default: false).
   void startProxy(bool blocking = false);
 
-  /// Stop the proxy service.
+  /// Close admission and drain accepted work. On failure, throws and retains registrations;
+  /// the caller must keep backing allocations alive. Join old GPU launches before restarting a clean service.
   void stopProxy();
 
  private:
@@ -91,12 +92,19 @@ class ProxyService : public BaseProxyService {
   std::shared_ptr<Proxy> proxy_;
   std::unordered_map<std::shared_ptr<BaseConnection>, int> inflightRequests_;
   // Latest pending TriggerFlush FIFO position per connection. Proxy publishes pos+1 to the
-  // connection's gpuFlushDonePos_ when the CQ drains, then erases the entry.
-  std::unordered_map<std::shared_ptr<BaseConnection>, uint64_t> pendingFlushPos_;
+  // (FIFO, connection) completion word when the CQ drains, then erases the entry.
+  struct PendingFlush {
+    uint64_t pos = 0;
+    bool includesSubmission = false;
+  };
+  std::unordered_map<std::shared_ptr<BaseConnection>, PendingFlush> pendingFlushPos_;
+  // Left set if a provider call throws after it may have posted work or consumed completions.
+  bool providerStateUnproven_ = false;
 
   ProxyHandlerResult handleTrigger(ProxyTrigger triggerRaw);
   void progressFlushes();
   void drainPendingOperations();
+  void drainForDestruction();
 };
 
 /// Port channel without specifying source/destination memory regions.

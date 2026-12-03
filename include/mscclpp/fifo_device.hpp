@@ -115,17 +115,63 @@ union alignas(16) ProxyTrigger {
 
 static_assert(sizeof(ProxyTrigger) == 16, "ProxyTrigger must be exactly two 64-bit words");
 
+namespace detail {
+enum class ProxyState : uint32_t { Open, Closing, Stopped, Failed };
+enum class ProxyWait { Pending, Ready, Failed };
+
+#if defined(MSCCLPP_DEVICE_COMPILE)
+MSCCLPP_DEVICE_INLINE void proxyTrap() {
+#if defined(MSCCLPP_DEVICE_CUDA)
+  asm volatile("trap;" ::: "memory");
+#else
+  __builtin_trap();
+#endif
+}
+#endif
+}  // namespace detail
+
 /// Concurrent FIFO where multiple device threads (the number of threads should not exceed the FIFO size) to push
 /// Head pointer is on device, tail pointer is on host (readable by device).
 /// The FIFO’s capacity is limited only by MAX_UINT64—effectively infinite for practical use. Exceeding this limit will
 /// overflow the counter and lead to undefined behavior.
 struct FifoDeviceHandle {
 #if defined(MSCCLPP_DEVICE_COMPILE)
+  /// Standalone FIFOs have no proxy lifecycle.
+  MSCCLPP_DEVICE_INLINE detail::ProxyState proxyState() const {
+    return state ? static_cast<detail::ProxyState>(atomicLoad(state, memoryOrderAcquire)) : detail::ProxyState::Open;
+  }
+
+  /// A stopped consumer cannot make a pending slot or flush successful.
+  MSCCLPP_DEVICE_INLINE bool proxyStopped() const {
+    auto s = proxyState();
+    return s == detail::ProxyState::Stopped || s == detail::ProxyState::Failed;
+  }
+
+  /// Classify a slot or flush without mistaking shutdown for a successful acknowledgement.
+  MSCCLPP_DEVICE_INLINE detail::ProxyWait progress(uint64_t* word, uint64_t pos, uint64_t& observed) const {
+    if ((observed = atomicLoad(word, memoryOrderAcquire)) > pos) return detail::ProxyWait::Ready;
+    if (!proxyStopped()) return detail::ProxyWait::Pending;
+    // The final acknowledgement may have raced the first load. The terminal state acquires it.
+    return (observed = atomicLoad(word, memoryOrderAcquire)) > pos ? detail::ProxyWait::Ready
+                                                                   : detail::ProxyWait::Failed;
+  }
+
+  /// Wait for a real acknowledgement or fail-stop; void channel APIs cannot return a failure.
+  MSCCLPP_DEVICE_INLINE uint64_t waitForPosition(uint64_t* word, uint64_t pos,
+                                                 [[maybe_unused]] int64_t maxSpinCount) const {
+    uint64_t observed;
+    detail::ProxyWait result;
+    POLL_MAYBE_JAILBREAK((result = progress(word, pos, observed)) == detail::ProxyWait::Pending, maxSpinCount);
+    if (result == detail::ProxyWait::Failed) detail::proxyTrap();
+    return observed;
+  }
+
   /// Push a trigger to the FIFO.
   /// @param trigger Trigger to push.
   /// @param maxSpinCount Max spin count before assert. Never assert if negative.
   /// @return Previous head of the FIFO where the trigger was pushed.
   MSCCLPP_DEVICE_INLINE uint64_t push(ProxyTrigger trigger, int64_t maxSpinCount = 1000000) {
+    if (proxyState() != detail::ProxyState::Open) detail::proxyTrap();
     uint64_t prevHead = atomicFetchAdd<uint64_t, scopeDevice>(head, 1, memoryOrderRelaxed);
 
     // Wait until the slot's previous occupant has been consumed. Lap parity identifies a stale
@@ -149,13 +195,20 @@ struct FifoDeviceHandle {
     //
     // sm_80 used __threadfence_system() plus a relaxed store here, which was once faster. On
     // A100 with CUDA 12.9 it is no longer, according to `FifoTest.Fifo`.
-    asm volatile("st.global.release.sys.v2.u64 [%0], {%1,%2};" ::"l"(triggerPtr), "l"(trigger.fst), "l"(trigger.snd));
+    asm volatile("st.global.release.sys.v2.u64 [%0], {%1,%2};" ::"l"(triggerPtr), "l"(trigger.fst), "l"(trigger.snd)
+                 : "memory");
 #else   // !defined(MSCCLPP_DEVICE_CUDA)
     // No vector store here, so order the payload ahead of the commit explicitly.
     atomicStore(&(triggerPtr->fst), trigger.fst, memoryOrderRelaxed);
     atomicStore(&(triggerPtr->snd), trigger.snd, memoryOrderRelease);
 #endif  // !defined(MSCCLPP_DEVICE_CUDA)
 
+    if (state) {
+      // Pair with the consumer's store/load fence. Either shutdown sees the committed
+      // slot, or we observe closure and must obtain an actual dequeue acknowledgement.
+      __threadfence_system();
+      if (proxyState() != detail::ProxyState::Open) sync(prevHead, maxSpinCount);
+    }
     return prevHead;
   }
 
@@ -164,7 +217,9 @@ struct FifoDeviceHandle {
   /// @return True if the trigger is popped; false otherwise.
   MSCCLPP_DEVICE_INLINE bool poll(uint64_t fifoHead) {
     uint64_t val;
-    if (fifoHead < (val = atomicLoad(tail, memoryOrderAcquire))) {
+    auto result = progress(tail, fifoHead, val);
+    if (result == detail::ProxyWait::Failed) detail::proxyTrap();
+    if (result == detail::ProxyWait::Ready) {
       // Same as in sync(), this may write a stale value to tailCache.
       *tailCache = val;
       return true;
@@ -176,12 +231,10 @@ struct FifoDeviceHandle {
   /// @param fifoHead FIFO head where the trigger was pushed.
   /// @param maxSpinCount Max spin count before assert. Never assert if negative.
   MSCCLPP_DEVICE_INLINE void sync(uint64_t fifoHead, [[maybe_unused]] int64_t maxSpinCount = 1000000) {
-    uint64_t val;
-    POLL_MAYBE_JAILBREAK((fifoHead >= (val = atomicLoad(tail, memoryOrderAcquire))), maxSpinCount);
     // If multiple threads sync in parallel, this may write a stale value to tailCache.
     // This is fine, as the tailCache is for avoiding unnecessary syncs from the push(),
     // which can work as long as the tailCache is not stale by the length of the FIFO.
-    *tailCache = val;
+    *tailCache = waitForPosition(tail, fifoHead, maxSpinCount);
   }
 #endif  // defined(MSCCLPP_DEVICE_COMPILE)
 
@@ -199,6 +252,8 @@ struct FifoDeviceHandle {
   uint64_t sizeMask;
   /// log2(size), for extracting the lap from a position.
   uint64_t sizeShift;
+  /// Optional host-published lifecycle for a managed proxy FIFO.
+  uint32_t* state;
 };
 
 }  // namespace mscclpp

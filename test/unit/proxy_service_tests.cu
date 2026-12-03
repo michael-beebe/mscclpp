@@ -1,9 +1,11 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+#include <atomic>
 #include <chrono>
 #include <memory>
 #include <mscclpp/core.hpp>
+#include <mscclpp/errors.hpp>
 #include <mscclpp/gpu_utils.hpp>
 #include <mscclpp/port_channel.hpp>
 #include <thread>
@@ -11,6 +13,7 @@
 #include <vector>
 
 #include "../framework.hpp"
+#include "connection.hpp"
 
 namespace {
 template <class Func>
@@ -65,6 +68,216 @@ TEST(ProxyServiceTest, PlainHandleDefaults) {
 __global__ void kernelProxyServiceTransfer(mscclpp::PortChannelDeviceHandle<> channel, size_t bytes) {
   channel.putWithSignalAndFlush(0, 0, bytes);
   channel.wait();
+}
+
+namespace {
+
+class PendingFlushConnection final : public mscclpp::BaseConnection {
+ public:
+  using BaseConnection::BaseConnection;
+  mscclpp::Transport transport() const override { return localEndpoint_.transport(); }
+  mscclpp::Transport remoteTransport() const override { return transport(); }
+  void write(mscclpp::RegisteredMemory, uint64_t, mscclpp::RegisteredMemory, uint64_t, uint64_t) override {}
+  void updateAndSync(mscclpp::RegisteredMemory, uint64_t, uint64_t*, uint64_t) override {}
+  void accumulate(mscclpp::RegisteredMemory, uint64_t, int64_t) override {}
+  void flush(int64_t) override {
+    if (failNextDrain.exchange(false)) throw mscclpp::Error("Flush is pending", mscclpp::ErrorCode::Timeout);
+  }
+  void requestFlush() override {}
+  bool progressFlush() override {
+    polled.store(true);
+    if (failProgress) throw mscclpp::Error("Test progress failure", mscclpp::ErrorCode::Timeout);
+    return false;
+  }
+  std::atomic<bool> polled{false};
+  std::atomic<bool> failNextDrain{false};
+  bool failProgress = false;
+};
+
+struct FlushObservation {
+  uint64_t fifoPos;
+  uint64_t donePos;
+  mscclpp::detail::ProxyWait flush;
+  mscclpp::detail::ProxyWait slot;
+};
+
+__global__ void enqueueProxyFlush(mscclpp::BasePortChannelDeviceHandle<> channel, FlushObservation* observation) {
+  // Enqueue without waiting: a correctly uncompleted flush must not leave the test kernel spinning.
+  observation->fifoPos = channel.fifo_.push({mscclpp::TriggerFlush, 0, 0, 0, 0, 0, channel.semaphoreId_});
+}
+
+__global__ void sampleProxyFlush(mscclpp::BasePortChannelDeviceHandle<> channel, FlushObservation* observation,
+                                 uint64_t slotPos) {
+  observation->flush = channel.fifo_.progress(channel.flushDonePos_, observation->fifoPos, observation->donePos);
+  uint64_t tail;
+  observation->slot = channel.fifo_.progress(channel.fifo_.tail, slotPos, tail);
+}
+
+__global__ void enqueueAroundHole(mscclpp::BasePortChannelDeviceHandle<> channel) {
+  mscclpp::atomicFetchAdd<uint64_t, mscclpp::scopeDevice>(channel.fifo_.head, 1, mscclpp::memoryOrderRelaxed);
+  channel.fifo_.push({mscclpp::TriggerFlush, 0, 0, 0, 0, 0, channel.semaphoreId_});
+}
+
+struct TestConnection {
+  TestConnection() {
+    auto context = mscclpp::Context::create();
+    auto endpoint = context->createEndpoint({mscclpp::Transport::CudaIpc, {mscclpp::DeviceType::GPU, 0}});
+    pending = std::make_shared<PendingFlushConnection>(context, endpoint);
+    mscclpp::BaseConnection::getImpl(connection) = pending;
+  }
+  mscclpp::Connection connection;
+  std::shared_ptr<PendingFlushConnection> pending;
+};
+
+template <typename Func>
+bool throwsTimeout(Func fn) {
+  try {
+    fn();
+  } catch (const mscclpp::Error& e) {
+    return e.getErrorCode() == mscclpp::ErrorCode::Timeout;
+  }
+  return false;
+}
+
+}  // namespace
+
+TEST(ProxyServiceTest, ShutdownDoesNotCompletePendingFlush) {
+  MSCCLPP_CUDATHROW(cudaSetDevice(0));
+  TestConnection test;
+  mscclpp::SemaphoreStub stub(test.connection);
+  mscclpp::ProxyService service;
+  auto id = service.addSemaphore(mscclpp::Semaphore(stub, stub));
+  auto channel = service.basePortChannel(id);
+  auto handle = channel.deviceHandle<mscclpp::PortChannelBackend::Host>();
+  auto observed = mscclpp::detail::gpuCallocShared<FlushObservation>();
+  service.startProxy(true);
+  enqueueProxyFlush<<<1, 1>>>(handle, observed.get());
+  MSCCLPP_CUDATHROW(cudaGetLastError());
+  MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
+
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (!test.pending->polled.load() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+  ASSERT_TRUE(test.pending->polled.load());
+  ASSERT_EQ(mscclpp::atomicLoad(handle.flushDonePos_, mscclpp::memoryOrderAcquire), uint64_t{0});
+  // No work was submitted; reporting the failed flush must not require a DMA drain at destruction.
+  test.pending->failNextDrain.store(true);
+  EXPECT_TRUE(throwsTimeout([&] { service.stopProxy(); }));
+  EXPECT_TRUE(throwsTimeout([&] { service.stopProxy(); }));
+  EXPECT_TRUE(throwsTimeout([&] { service.startProxy(true); }));
+
+  sampleProxyFlush<<<1, 1>>>(handle, observed.get(), 1);
+  MSCCLPP_CUDATHROW(cudaGetLastError());
+  FlushObservation result;
+  MSCCLPP_CUDATHROW(cudaMemcpy(&result, observed.get(), sizeof(result), cudaMemcpyDeviceToHost));
+  EXPECT_LE(result.donePos, result.fifoPos);
+  EXPECT_TRUE(result.flush == mscclpp::detail::ProxyWait::Failed);
+  EXPECT_TRUE(result.slot == mscclpp::detail::ProxyWait::Failed);
+}
+
+TEST(ProxyServiceTest, DrainsCommittedWorkBeyondReservationHole) {
+  MSCCLPP_CUDATHROW(cudaSetDevice(0));
+  TestConnection test;
+  mscclpp::SemaphoreStub stub(test.connection);
+  mscclpp::Semaphore semaphore(stub, stub);
+  mscclpp::ProxyService service(2);
+  auto channel = service.basePortChannel(service.addSemaphore(semaphore));
+  auto handle = channel.deviceHandle<mscclpp::PortChannelBackend::Host>();
+  service.startProxy(true);
+  enqueueAroundHole<<<1, 1>>>(handle);
+  MSCCLPP_CUDATHROW(cudaGetLastError());
+  MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
+
+  bool closing = false;
+  std::thread producer([&] {
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (std::chrono::steady_clock::now() < deadline) {
+      if (mscclpp::atomicLoad(handle.fifo_.state, mscclpp::memoryOrderAcquire) ==
+          static_cast<uint32_t>(mscclpp::detail::ProxyState::Closing)) {
+        closing = true;
+        break;
+      }
+      std::this_thread::yield();
+    }
+    // Finish the reserved first slot; the actual GPU submission in the second must not be lost.
+    mscclpp::ProxyTrigger trigger{};
+    trigger.fields.type = mscclpp::TriggerFlush;
+    trigger.fields.reserved = 1;
+    mscclpp::atomicStore(&handle.fifo_.triggers[0].snd, trigger.snd, mscclpp::memoryOrderRelease);
+  });
+  try {
+    service.stopProxy();
+  } catch (...) {
+    producer.join();
+    throw;
+  }
+  producer.join();
+  EXPECT_TRUE(closing);
+  EXPECT_EQ(mscclpp::atomicLoad(handle.flushDonePos_, mscclpp::memoryOrderAcquire), uint64_t{2});
+  mscclpp::ProxyService next;
+  auto nextChannel = next.basePortChannel(next.addSemaphore(semaphore));
+  EXPECT_EQ(mscclpp::atomicLoad(nextChannel.deviceHandle<mscclpp::PortChannelBackend::Host>().flushDonePos_,
+                                mscclpp::memoryOrderAcquire),
+            uint64_t{0});
+}
+
+TEST(ProxyServiceTest, ReportsWorkerInitializationFailure) {
+  mscclpp::Proxy proxy([](mscclpp::ProxyTrigger) { return mscclpp::ProxyHandlerResult::Continue; },
+                       [] { throw mscclpp::Error("Test initialization failure", mscclpp::ErrorCode::Timeout); });
+  EXPECT_TRUE(throwsTimeout([&] { proxy.start(true); }));
+  EXPECT_TRUE(throwsTimeout([&] { proxy.stop(); }));
+}
+
+TEST(ProxyServiceTest, FullFifoDoesNotAcknowledgeASlotOnFailure) {
+  MSCCLPP_CUDATHROW(cudaSetDevice(0));
+  TestConnection test;
+  mscclpp::SemaphoreStub stub(test.connection);
+  mscclpp::ProxyService service(2);
+  auto channel = service.basePortChannel(service.addSemaphore(mscclpp::Semaphore(stub, stub)));
+  auto handle = channel.deviceHandle<mscclpp::PortChannelBackend::Host>();
+  auto observed = mscclpp::detail::gpuCallocShared<FlushObservation>();
+  service.startProxy(true);
+  enqueueAroundHole<<<1, 1>>>(handle);
+  MSCCLPP_CUDATHROW(cudaGetLastError());
+  // Both positions are reserved. The next producer needs slot 0 to be popped.
+  // Sample its actual wait predicate; don't trap the GPU in the test.
+  auto slotState = [&] {
+    sampleProxyFlush<<<1, 1>>>(handle, observed.get(), 0);
+    MSCCLPP_CUDATHROW(cudaGetLastError());
+    FlushObservation result;
+    MSCCLPP_CUDATHROW(cudaMemcpy(&result, observed.get(), sizeof(result), cudaMemcpyDeviceToHost));
+    return result.slot;
+  };
+  EXPECT_TRUE(slotState() == mscclpp::detail::ProxyWait::Pending);
+  EXPECT_TRUE(throwsTimeout([&] { service.stopProxy(); }));
+  EXPECT_TRUE(slotState() == mscclpp::detail::ProxyWait::Failed);
+  EXPECT_EQ(mscclpp::atomicLoad(handle.fifo_.tail, mscclpp::memoryOrderAcquire), uint64_t{0});
+}
+
+TEST(ProxyServiceTest, ProgressFailureReachesGpuBeforeStop) {
+  MSCCLPP_CUDATHROW(cudaSetDevice(0));
+  TestConnection test;
+  test.pending->failProgress = true;
+  mscclpp::SemaphoreStub stub(test.connection);
+  mscclpp::ProxyService service;
+  auto channel = service.basePortChannel(service.addSemaphore(mscclpp::Semaphore(stub, stub)));
+  auto handle = channel.deviceHandle<mscclpp::PortChannelBackend::Host>();
+  auto observed = mscclpp::detail::gpuCallocShared<FlushObservation>();
+  service.startProxy();
+  enqueueProxyFlush<<<1, 1>>>(handle, observed.get());
+  MSCCLPP_CUDATHROW(cudaGetLastError());
+  MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
+  auto failed = static_cast<uint32_t>(mscclpp::detail::ProxyState::Failed);
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (mscclpp::atomicLoad(handle.fifo_.state, mscclpp::memoryOrderAcquire) != failed &&
+         std::chrono::steady_clock::now() < deadline)
+    std::this_thread::yield();
+  sampleProxyFlush<<<1, 1>>>(handle, observed.get(), 1);
+  MSCCLPP_CUDATHROW(cudaGetLastError());
+  FlushObservation result;
+  MSCCLPP_CUDATHROW(cudaMemcpy(&result, observed.get(), sizeof(result), cudaMemcpyDeviceToHost));
+  EXPECT_TRUE(result.flush == mscclpp::detail::ProxyWait::Failed);
+  EXPECT_LE(result.donePos, result.fifoPos);
+  EXPECT_TRUE(throwsTimeout([&] { service.stopProxy(); }));
 }
 
 TEST(ProxyServiceTest, Lifecycle) {

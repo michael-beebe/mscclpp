@@ -26,6 +26,7 @@ struct Fifo::Impl {
   detail::UniqueGpuPtr<uint64_t> head;
   detail::UniqueGpuHostPtr<uint64_t> tail;
   detail::UniqueGpuPtr<uint64_t> tailCache;
+  detail::UniqueGpuHostPtr<uint32_t> state;
   const int size;
   const uint64_t sizeMask;
   const uint64_t sizeShift;
@@ -54,6 +55,24 @@ MSCCLPP_API_CPP Fifo::Fifo(int size) {
 }
 
 MSCCLPP_API_CPP Fifo::~Fifo() = default;
+
+void Fifo::manageAdmission() {
+  pimpl_->state = detail::gpuCallocHostUnique<uint32_t>();
+  atomicStore(pimpl_->state.get(), static_cast<uint32_t>(detail::ProxyState::Stopped), memoryOrderRelease);
+}
+
+uint64_t Fifo::committedEnd() const {
+  // Producers reserve independently and can commit out of order. An empty tail alone
+  // is not proof that there are no accepted requests later in the current window.
+  const auto begin = tail();
+  for (uint64_t end = begin + size(); end != begin; --end) {
+    const auto pos = end - 1;
+    ProxyTrigger slot;
+    slot.snd = atomicLoad(&pimpl_->triggers.get()[pos & pimpl_->sizeMask].snd, memoryOrderAcquire);
+    if (slot.fields.reserved == (((pos >> pimpl_->sizeShift) & 1ULL) ^ 1ULL)) return end;
+  }
+  return begin;
+}
 
 MSCCLPP_API_CPP bool Fifo::poll(ProxyTrigger& trigger) {
   const uint64_t curTail = *(pimpl_->tail);
@@ -90,6 +109,7 @@ MSCCLPP_API_CPP FifoDeviceHandle Fifo::deviceHandle() const {
   deviceHandle.size = pimpl_->size;
   deviceHandle.sizeMask = pimpl_->sizeMask;
   deviceHandle.sizeShift = pimpl_->sizeShift;
+  deviceHandle.state = pimpl_->state.get();
   return deviceHandle;
 }
 

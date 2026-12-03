@@ -82,18 +82,27 @@ MSCCLPP_API_CPP ProxyService::ProxyService(int fifoSize) {
   };
   auto handlerFunc = [&](ProxyTrigger triggerRaw) { return handleTrigger(triggerRaw); };
   proxy_ = std::make_shared<Proxy>(handlerFunc, initFunc, fifoSize);
-  proxy_->pimpl_->setProgressHandler([this]() { progressFlushes(); });
+  proxy_->pimpl_->manageAdmission();
+  proxy_->pimpl_->progressHandler = [this]() { progressFlushes(); };
+  proxy_->pimpl_->drainHandler = [this]() { drainPendingOperations(); };
 }
 
 MSCCLPP_API_CPP ProxyService::~ProxyService() noexcept {
-  // Joining must succeed before any callback state can be destroyed.
-  proxy_->stop();
+  // Join before inspecting worker-owned state, even when the thread failed.
+  proxy_->pimpl_->join();
+  if (!proxy_->pimpl_->failure) return;
   try {
-    drainPendingOperations();
+    std::rethrow_exception(proxy_->pimpl_->failure);
   } catch (const std::exception& e) {
-    warnNoexcept("ProxyService teardown could not drain pending operations: ", e.what());
+    warnNoexcept("ProxyService stopped with an error: ", e.what());
   } catch (...) {
-    warnNoexcept("ProxyService teardown could not drain pending operations: unknown error");
+    warnNoexcept("ProxyService stopped with an unknown error");
+  }
+  try {
+    drainForDestruction();
+  } catch (...) {
+    warnNoexcept("ProxyService cannot establish DMA quiescence; refusing to release registrations");
+    std::terminate();
   }
 }
 
@@ -140,34 +149,37 @@ MSCCLPP_API_CPP PortChannel ProxyService::portChannel(SemaphoreId id, MemoryId d
 
 MSCCLPP_API_CPP void ProxyService::startProxy(bool blocking) { proxy_->start(blocking); }
 
-MSCCLPP_API_CPP void ProxyService::stopProxy() {
-  proxy_->stop();
-  drainPendingOperations();
-}
+MSCCLPP_API_CPP void ProxyService::stopProxy() { proxy_->stop(); }
 
 void ProxyService::drainPendingOperations() {
-  // Drain pending TriggerFlush operations. After a bounded loop, force-unblock any still-pending
-  // GPU waiters with a sentinel write (UINT64_MAX > any FIFO position).
-  for (int i = 0; i < 1000 && !pendingFlushPos_.empty(); ++i) {
-    progressFlushes();
-  }
-  if (!pendingFlushPos_.empty()) {
-    WARN(CONN, "stopProxy: ", pendingFlushPos_.size(), " connections still pending; writing sentinel");
-    for (auto& [conn, pos] : pendingFlushPos_) {
-      if (uint64_t* ptr = conn->getFlushDonePtr()) atomicStore(ptr, UINT64_MAX, memoryOrderRelease);
-    }
-    pendingFlushPos_.clear();
-  }
-  // Drain any remaining in-flight signaled posts that the proxy issued but never sync-flushed.
+  // flush(timeout) must establish the same drain as progressFlush(). Only then may a
+  // pending flush position be published. Never replay a failed handler or clear its bookkeeping.
   for (auto& [conn, count] : inflightRequests_) {
-    if (count <= 0) continue;
-    try {
+    auto it = pendingFlushPos_.find(conn);
+    if (count || it != pendingFlushPos_.end()) {
+      providerStateUnproven_ = count || (it != pendingFlushPos_.end() && it->second.includesSubmission);
       conn->flush(/*timeoutUsec=*/5'000'000);
-    } catch (const std::exception& e) {
-      WARN(CONN, "stopProxy: flush failed for a connection (continuing): ", e.what());
+      providerStateUnproven_ = false;
+      if (it != pendingFlushPos_.end()) {
+        atomicStore(proxy_->pimpl_->flushDone(conn), it->second.pos + 1, memoryOrderRelease);
+        pendingFlushPos_.erase(it);
+      }
+      count = 0;
     }
   }
-  inflightRequests_.clear();
+}
+
+void ProxyService::drainForDestruction() {
+  // A failed post can submit a prefix; a failed poll can consume CQEs. Retrying
+  // flush against a now-empty counter would not prove those operations drained.
+  if (providerStateUnproven_) throw Error("Indeterminate provider completion", ErrorCode::Aborted);
+  for (auto& [conn, count] : inflightRequests_) {
+    auto it = pendingFlushPos_.find(conn);
+    if (count || (it != pendingFlushPos_.end() && it->second.includesSubmission)) {
+      CudaDeviceGuard guard(conn->localDevice().id);
+      conn->flush(/*timeoutUsec=*/5'000'000);
+    }
+  }
 }
 
 ProxyHandlerResult ProxyService::handleTrigger(ProxyTrigger trigger) {
@@ -185,17 +197,23 @@ ProxyHandlerResult ProxyService::handleTrigger(ProxyTrigger trigger) {
   auto put = [&]() {
     RegisteredMemory& dst = memories_[trigger.fields.dstMemoryId];
     RegisteredMemory& src = memories_[trigger.fields.srcMemoryId];
+    providerStateUnproven_ = true;
     conn.write(dst, trigger.fields.dstOffset, src, trigger.fields.srcOffset, trigger.fields.size);
+    providerStateUnproven_ = false;
     numRequests++;
   };
   auto signal = [&]() {
+    providerStateUnproven_ = true;
     semaphore->signal();
+    providerStateUnproven_ = false;
     numRequests++;
   };
   auto accumulate = [&]() {
     RegisteredMemory& dst = memories_[trigger.fields.dstMemoryId];
     // The operand is the full fst word, spanning the size and srcOffset fields.
+    providerStateUnproven_ = true;
     conn.accumulate(dst, trigger.fields.dstOffset, static_cast<int64_t>(trigger.fst));
+    providerStateUnproven_ = false;
     numRequests++;
   };
 
@@ -231,11 +249,17 @@ ProxyHandlerResult ProxyService::handleTrigger(ProxyTrigger trigger) {
     // Record this flush's FIFO position. The GPU caller is spinning on flushDonePos_ > pos;
     // progressFlushes() publishes pos+1 once the CQ drains. A later flush on the same connection
     // overwrites this entry, and the CQ drain completes them all at once.
+    auto& pending = pendingFlushPos_[conn.impl_];
+    pending.pos = pos;
+    pending.includesSubmission |= numRequests != 0;
+    providerStateUnproven_ = pending.includesSubmission;
     conn.impl_->requestFlush();
-    pendingFlushPos_[conn.impl_] = pos;
+    providerStateUnproven_ = false;
     numRequests = 0;
   } else if (maxWriteQueueSize != -1 && numRequests >= maxWriteQueueSize) {
+    providerStateUnproven_ = true;
     conn.flush();  // flow-control flush stays blocking
+    providerStateUnproven_ = false;
     numRequests = 0;
   }
 
@@ -261,7 +285,8 @@ MSCCLPP_API_CPP BasePortChannelDeviceHandle<Backend> BasePortChannel::deviceHand
     }
     auto& conn = BaseConnection::getImpl(host->semaphore->connection());
     return BasePortChannelDeviceHandle<Backend>(host->id, host->semaphore->deviceHandle(),
-                                                host->proxy->fifo()->deviceHandle(), conn->getFlushDonePtr());
+                                                host->proxy->fifo()->deviceHandle(),
+                                                host->proxy->pimpl_->flushDone(conn));
   }
 }
 
@@ -299,9 +324,12 @@ template PortChannelDeviceHandle<PortChannelBackend::Device> PortChannel::device
 
 void ProxyService::progressFlushes() {
   for (auto it = pendingFlushPos_.begin(); it != pendingFlushPos_.end();) {
-    if (it->first->progressFlush()) {
+    providerStateUnproven_ = it->second.includesSubmission || inflightRequests_.at(it->first) != 0;
+    bool done = it->first->progressFlush();
+    providerStateUnproven_ = false;
+    if (done) {
       // CQ drained: publish pos+1 to unblock GPU waiters whose own pos <= recorded pos.
-      atomicStore(it->first->getFlushDonePtr(), it->second + 1, memoryOrderRelease);
+      atomicStore(proxy_->pimpl_->flushDone(it->first), it->second.pos + 1, memoryOrderRelease);
       it = pendingFlushPos_.erase(it);
     } else {
       ++it;

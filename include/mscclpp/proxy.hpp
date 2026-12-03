@@ -44,10 +44,10 @@ class Proxy {
   /// Destructor. Stops proxy if running.
   ~Proxy();
 
-  /// Start proxy.
+  /// Start proxy. Serialize lifecycle calls. Join GPU producers from a previous run before restarting.
   void start(bool blocking = false);
 
-  /// Stop proxy.
+  /// Stop proxy. Rethrows the original worker error, including on subsequent calls.
   void stop();
 
   /// Get reference to FIFO used by proxy.
@@ -56,6 +56,8 @@ class Proxy {
 
  private:
   friend class ProxyService;
+  friend struct BasePortChannel;
+  friend struct PortChannel;
   struct Impl;
   std::unique_ptr<Impl> pimpl_;
 };

@@ -73,12 +73,6 @@ class BaseConnection {
   /// @return true if no flush is pending (CQ fully drained or no request).
   virtual bool progressFlush() { return true; }
 
-  /// Get pointer to the GPU-visible flush-done position (host-pinned memory).
-  /// ProxyService writes "one past the highest completed FIFO position" here when the CQ
-  /// drains; GPU threads spin on it (`waitFlush`) until it surpasses their own push position.
-  /// @note Pointer is valid for the lifetime of this Connection.
-  uint64_t* getFlushDonePtr() const { return gpuFlushDonePos_.get(); }
-
   virtual Transport transport() const = 0;
 
   virtual Transport remoteTransport() const = 0;
@@ -129,11 +123,6 @@ class BaseConnection {
   std::shared_ptr<Context> context_;
   Endpoint localEndpoint_;
   int maxWriteQueueSize_;
-
-  // GPU-visible flush-done position (host-pinned memory). ProxyService writes one past the
-  // highest FIFO position whose TriggerFlush request has fully completed on this connection
-  // (CQ drained for IB, synchronous flush() returned for non-IB).
-  std::shared_ptr<uint64_t> gpuFlushDonePos_;
 };
 
 class CudaIpcConnection : public BaseConnection {

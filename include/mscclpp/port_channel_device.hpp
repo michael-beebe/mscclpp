@@ -31,8 +31,9 @@ namespace detail {
 /// wait condition `flushDonePos > fifoPos` is satisfied exactly when our own request has
 /// been completed. Using the FIFO push position as the wait target couples the wait to the
 /// FIFO order, avoiding races when multiple GPU threads concurrently flush the same channel.
-MSCCLPP_DEVICE_INLINE void waitFlush(uint64_t* flushDonePos, uint64_t fifoPos, [[maybe_unused]] int64_t maxSpinCount) {
-  POLL_MAYBE_JAILBREAK((atomicLoad<uint64_t, scopeSystem>(flushDonePos, memoryOrderAcquire) <= fifoPos), maxSpinCount);
+MSCCLPP_DEVICE_INLINE void waitFlush(const FifoDeviceHandle& fifo, uint64_t* flushDonePos, uint64_t fifoPos,
+                                     [[maybe_unused]] int64_t maxSpinCount) {
+  fifo.waitForPosition(flushDonePos, fifoPos, maxSpinCount);
 }
 #endif  // defined(MSCCLPP_DEVICE_COMPILE)
 }  // namespace detail
@@ -141,7 +142,7 @@ struct BasePortChannelDeviceHandle<PortChannelBackend::Host> {
                                                    uint64_t srcOffset, uint64_t size, int64_t maxSpinCount = 1000000) {
     static_assert(Mode == Concurrency::Device, "Host-backed PortChannel only supports Concurrency::Device");
     uint64_t pos = fifo_.push({TriggerPutWithSignalAndFlush, dstId, dstOffset, srcId, srcOffset, size, semaphoreId_});
-    detail::waitFlush(flushDonePos_, pos, maxSpinCount);
+    detail::waitFlush(fifo_, flushDonePos_, pos, maxSpinCount);
   }
 
   /// Push a TriggerPutWithSignalAndFlush to the FIFO.
@@ -162,7 +163,7 @@ struct BasePortChannelDeviceHandle<PortChannelBackend::Host> {
   MSCCLPP_DEVICE_INLINE void flush(int64_t maxSpinCount = 1000000) {
     static_assert(Mode == Concurrency::Device, "Host-backed PortChannel only supports Concurrency::Device");
     uint64_t pos = fifo_.push({TriggerFlush, 0, 0, 0, 0, 0, semaphoreId_});
-    detail::waitFlush(flushDonePos_, pos, maxSpinCount);
+    detail::waitFlush(fifo_, flushDonePos_, pos, maxSpinCount);
   }
 
   /// Push an accumulate trigger to the FIFO: add a 64-bit value to remote memory.

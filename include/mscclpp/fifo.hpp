@@ -52,6 +52,9 @@ class Fifo {
   flushTail([[maybe_unused]] bool sync = false) {}
 
  private:
+  friend class Proxy;
+  void manageAdmission();
+  uint64_t committedEnd() const;
   struct Impl;
   std::unique_ptr<Impl> pimpl_;
 };
