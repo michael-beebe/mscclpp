@@ -1,5 +1,5 @@
 // Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
+// Licensed under the MIT License.
 
 #include <mscclpp/gpu_utils.hpp>
 #include <mscclpp/semaphore.hpp>
@@ -42,7 +42,7 @@ std::shared_ptr<uint64_t> SemaphoreStub::Impl::gpuCallocToken([[maybe_unused]] s
 #endif  // !defined(MSCCLPP_USE_ROCM)
 }
 
-SemaphoreStub::Impl::Impl(const Connection& connection) : connection_(connection) {
+SemaphoreStub::Impl::Impl(const Connection& connection) : connection_(connection), device_(connection.localDevice()) {
   // Allocate a semaphore ID on the local device
   const Device& localDevice = connection_.localDevice();
   if (localDevice.type == DeviceType::CPU) {
@@ -178,11 +178,7 @@ MSCCLPP_API_CPP Host2HostSemaphore::Host2HostSemaphore(const Semaphore& semaphor
   }
   auto connImpl = BaseConnection::getImpl(connection());
   if (connImpl->isSignalForwarding()) {
-    // Signal forwarding mode: tell the recv thread where to write the incoming token.
-    // Non-owning shared_ptr: Host2HostSemaphore outlives the connection, so the memory stays valid.
-    auto token =
-        std::shared_ptr<uint64_t>(reinterpret_cast<uint64_t*>(semaphore_.localMemory().data()), [](uint64_t*) {});
-    connImpl->startSignalForwarding(std::move(token));
+    connImpl->startSignalForwarding(semaphore_.pimpl_->localStub_.pimpl_->token_);
   }
 }
 

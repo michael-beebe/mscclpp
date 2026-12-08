@@ -24,6 +24,11 @@
 #if defined(MSCCLPP_USE_CUDA)
 inline void requireGdrForIbMode(IbMode mode, mscclpp::Transport ibTransport) {
   if (mscclpp::gdrEnabled()) return;  // GDRCopy available — nothing to skip.
+#if defined(MSCCLPP_USE_MRC)
+  if (mode != IbMode::Device) {
+    SKIP_TEST() << "Native MRC GPU signal forwarding requires GDRCopy: " << mscclpp::gdrStatusMessage();
+  }
+#endif
   if (mode == IbMode::HostNoAtomic) {
     SKIP_TEST() << "HostNoAtomic requires GDRCopy on CUDA: " << mscclpp::gdrStatusMessage();
   }
@@ -82,6 +87,9 @@ inline void requireCudaIpcRankZeroPeers(int lastPeer) {
 #define REQUIRE_CUDA_IPC_AVAILABLE requireCudaIpcRankZeroPeers(/*lastPeer=*/1)
 
 inline void requireIbRdmaAtomics(mscclpp::Transport ibTransport) {
+#if defined(MSCCLPP_USE_MRC)
+  SKIP_TEST() << "Native MRC does not support RDMA atomics";
+#endif
   int localSupport = 0;
   try {
     std::string devName = mscclpp::getIBDeviceName(ibTransport);
@@ -1029,8 +1037,11 @@ TEST(PortChannelOneToOneTest, AccumulateEthernetRejectsInvalidTargets) {
 TEST(PortChannelOneToOneTest, AccumulateIbHostNoAtomicRejected) {
   REQUIRE_IBVERBS;
   requireGdrForHostNoAtomicCollective(/*firstRank=*/0, /*secondRank=*/1);
-  const char* expected = mscclpp::AllMRCTransports.has(ibTransport) ? "not supported in MRC no-atomic mode"
-                                                                    : "not supported in IB no-atomic mode";
+#if defined(MSCCLPP_USE_MRC)
+  const char* expected = "not supported in MRC no-atomic mode";
+#else
+  const char* expected = "not supported in IB no-atomic mode";
+#endif
   testAccumulateRejected(ibTransport, IbMode::HostNoAtomic, /*tag=*/77, expected,
                          /*checkHugeOffset=*/true);
 }

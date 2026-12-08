@@ -8,20 +8,20 @@ context, endpoint, and registered-memory code. `Connection` is the I/O abstracti
 | Internal interface / IB implementation | Responsibility |
 | --- | --- |
 | `RdmaProvider` / `IbProvider` | Own `IbCtx`; provide endpoint and memory factories; cached per transport by `Context::Impl`. |
-| `RdmaEndpoint` / `IbEndpoint` | Own a local host or GPUNetIO QP, or imported metadata; serialize it; construct `IBConnection` or `GpuNetIoConnection`. |
-| `RdmaMemory` / `IbMemory` | Own a local MR or imported metadata; serialize it. |
+| `RdmaEndpoint` / `IbEndpoint` | Own a local host or GPUNetIO QP, or imported metadata; serialize it; construct `VerbsConnection` or `GpuNetIoConnection`. |
+| `RdmaMemory` / `VerbsMemory` | Own a local MR or imported metadata; serialize it. |
 
 ```{mermaid}
 flowchart LR
     C[Context] --> B["IbProvider : RdmaProvider"]
     E[Endpoint] --> Q["IbEndpoint : RdmaEndpoint"]
-    R[RegisteredMemory] --> M["IbMemory : RdmaMemory"]
+    R[RegisteredMemory] --> M["VerbsMemory : RdmaMemory"]
     Q -->|retain when local| B
     M -->|retain when local| B
     B --> I["IbCtx / PD"]
     Q --> QP[IbQp]
-    M --> MR[IbMr]
-    Q -. factory .-> Conn[IBConnection]
+    M --> MR[VerbsMr]
+    Q -. factory .-> Conn[VerbsConnection]
 ```
 
 Solid arrows denote ownership. Endpoints and registrations can exist without a
@@ -38,8 +38,10 @@ and Python; C++ use is deprecated in favor of `RDMA0`-`RDMA7`.
 Transport count, flag layout, and wire tags remain unchanged.
 Diagnostics print `RDMA0`-`RDMA7`. The slots identify
 devices independently of the provider (IB or native MRC); they do not select
-a backend. Provider selection and compatible peer metadata are defined
-separately, without adding another eight transport values per provider.
+a protocol. `MSCCLPP_USE_MRC` selects native MRC; `MSCCLPP_USE_MRC_SHIM`
+selects the shim path; otherwise the provider uses IB. Native and shim modes
+are mutually exclusive. Endpoint metadata carries an IB/MRC discriminator,
+without adding another eight transport values per provider.
 
 Registered-memory records contain a transport tag, IPC metadata and an owning
 `RdmaMemory` pointer, with no IB fields or header dependency. Generic serialization
@@ -53,7 +55,7 @@ pointers.
 Per-record ownership preserves imported duplicate transports and their order.
 IB imports preserve metadata bytes, including padding, and work in IB-disabled
 builds. Factories bind transports to concrete resource types; IB code checks the
-tag before a `static_cast` to `IbMemory`, without per-write RTTI.
+tag before a `static_cast` to `VerbsMemory`, without per-write RTTI.
 
 RDMA classification and compatibility live with provider dispatch. Different IB
 device indices are compatible; classification as RDMA does not establish
@@ -71,7 +73,7 @@ flowchart LR
     G[GPU kernel] --> F["PortChannel / FIFO"]
     F --> P[ProxyService]
     P --> C[Connection]
-    C --> I[IBConnection]
+    C --> I[VerbsConnection]
     I --> Q[IbQp]
 ```
 
@@ -82,8 +84,15 @@ define posting, signaling/forwarding, CQ polling and flush behavior.
 
 Provider resource interfaces cover endpoints, registrations and metadata import
 independently of I/O. Embedding provider-specific fields in generic framework
-classes duplicates ownership and metadata handling; abstracting QP operations
-duplicates the `Connection` boundary.
+classes duplicates ownership and metadata handling. SDK adapters below the shared
+verbs implementation translate IB/MRC operations without adding a provider I/O layer.
 
-Interfaces live in `src/core/include/`; concrete IB code is in `ib.hpp`/`ib.cc`.
+Interfaces live in `src/core/include/`. Implementation is separated by responsibility:
+
+| Files | Responsibility |
+| --- | --- |
+| `verbs_adapter.hpp`, `ib_adapter.cc`, `mrc_adapter.cc` | `IbAdapter`/`MrcAdapter` SDK adapters and MRC hints. |
+| `verbs.hpp` / `verbs.cc` | Shared contexts, PDs/MRs, QPs, work requests and completions. |
+| `verbs_provider.hpp` / `verbs_provider.cc` | RDMA resource wrappers, metadata and shared host connections. |
+
 `BaseConnection` shares validation helpers across connection implementations.

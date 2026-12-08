@@ -1,43 +1,46 @@
-# Native MRC QP and congestion-control hints
+# Native MRC
 
-Build with `MSCCLPP_USE_MRC=ON` and select a native `MRC0`–`MRC7` transport.
-Hints apply only to the native MRC host backend, not IB, IB-over-shim or GPUNetIO.
-The environment is cached on the first call to `mscclpp::env()`; set these
-variables before initializing MSCCL++.
+`RDMA0`-`RDMA7` identify devices for all RDMA protocols. Select the protocol at
+build time:
 
-| Variable | Default | Meaning |
-|---|---:|---|
-| `MSCCLPP_MRC_QP_HINT_ENABLE` | `0` | `1` creates a hint for every native MRC QP and attaches it during INIT. `0` skips both QP and CC hints. |
-| `MSCCLPP_MRC_CC_INIT_RATE` | `0` | Initial CC rate, passed unchanged to each QP. |
-| `MSCCLPP_MRC_CC_MIN_RATE` | `0` | Connection-wide minimum rate, divided by the connection's QP count with integer truncation. |
-| `MSCCLPP_MRC_CC_MAX_RATE` | `0` | Maximum CC rate, passed unchanged to each QP. |
+| CMake options | Protocol |
+|---|---|
+| `MSCCLPP_USE_IB=ON` | IB (default) |
+| `MSCCLPP_USE_IB=ON`, `MSCCLPP_USE_MRC=ON` | Native MRC through the MRC SDK |
+| `MSCCLPP_USE_IB=ON`, `MSCCLPP_USE_MRC_SHIM=ON` | MRC through the existing libibverbs shim |
 
-Rates are nonnegative decimal integers in provider-specific units, **not bits
-per second**. Effective per-QP values must fit `uint32_t`; the provider may
-impose tighter limits. NVIDIA's line-rate encoding is 1048576.
+Native MRC and shim mode are mutually exclusive. Shim mode retains the existing
+`MSCCLPP_IBV_SO` and `VMRC_LIBIBVERBS_SO` library settings. Native MRC bypasses
+those shim settings and requires the MRC SDK headers and `libnv_mrc`.
 
-For example, set `MSCCLPP_MRC_QP_HINT_ENABLE=1`,
-`MSCCLPP_MRC_CC_INIT_RATE=1048576`, `MSCCLPP_MRC_CC_MIN_RATE=65536` and
-`MSCCLPP_MRC_CC_MAX_RATE=1048576` before starting the application.
+Native MRC supports host WRITE and WRITE_WITH_IMM; network atomics and Device
+(GPUNetIO) mode are unsupported. GPU signal forwarding on CUDA requires GDRCopy;
+CPU endpoints do not. Use matching protocols on both peers. Endpoint metadata
+includes a protocol discriminator to reject IB/MRC mismatches. Endpoint options
+and metadata have changed, so communicating processes must use matching versions.
+RDMA transport values and the 11-bit transport flag layout are unchanged.
 
-The encoding matches the rebased native NCCL plugin: if any effective rate is
-nonzero, a version-1 16-byte vendor payload contains the initial, minimum and
-maximum rates with zero reserved bytes. With all rates zero, the entire vendor
-configuration remains zero, preserving provider CC defaults while topology
-hints are still enabled. With hints disabled, CC settings are not read or
-validated.
+## Queue pair hints
 
-Each current MSCCL++ connection owns one QP. Its hint advertises
-`num_qps_per_peer=1` and `num_send_peers=1`, so MIN_RATE division is currently by
-one. These counts describe the connection, not every connection in a process.
+Hints are configured per endpoint, not through environment variables:
 
-Hint creation or INIT attachment failures fail endpoint construction; they do
-not silently discard the requested settings. Hints are released after their QP,
-including construction failure cleanup. A failed QP destruction never frees
-its attached hint. Enable `MSCCLPP_LOG_LEVEL=INFO` with the `ENV,NET` subsystems
-to see effective options and per-QP hint rates.
+```cpp
+mscclpp::EndpointConfig config(mscclpp::Transport::RDMA0);
+config.ib.mrc.qpHintEnable = true;
+config.ib.mrc.ccInitRate = 1048576;
+config.ib.mrc.ccMinRate = 65536;
+config.ib.mrc.ccMaxRate = 1048576;
+auto endpoint = context->createEndpoint(config);
+```
 
-Native MRC remains host-only, with WRITE and WRITE_WITH_IMM. Network atomics and
-Device mode are unsupported. In the tested DOCA 3.2/GPUNetIO environment, the
-previously validated SDK-first loading order is still required; hints do not
-resolve the bundled/SDK symbol collision.
+`EndpointConfig::RdmaOptions` is the canonical options type;
+`EndpointConfig::Ib` and the `ib` member remain source-compatible names.
+Hints are ignored by IB and shim builds. Disabled hints do not validate rates.
+Enabled hints advertise one QP per peer and one sending peer per connection.
+
+Rates are nonnegative provider-specific units, **not bits per second**. The
+minimum is connection-wide and divided by the QP count; effective per-QP values
+must fit `uint32_t`. Nonzero rates produce the native plugin's version-1, 16-byte
+vendor payload. All-zero rates preserve provider CC defaults. Requested hint
+creation or attachment failures fail endpoint construction rather than silently
+discarding the options.

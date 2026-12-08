@@ -114,14 +114,6 @@ void register_core(nb::module_& m) {
       .value("RDMA5", Transport::RDMA5)
       .value("RDMA6", Transport::RDMA6)
       .value("RDMA7", Transport::RDMA7)
-      .value("MRC0", Transport::MRC0)
-      .value("MRC1", Transport::MRC1)
-      .value("MRC2", Transport::MRC2)
-      .value("MRC3", Transport::MRC3)
-      .value("MRC4", Transport::MRC4)
-      .value("MRC5", Transport::MRC5)
-      .value("MRC6", Transport::MRC6)
-      .value("MRC7", Transport::MRC7)
       .value("NumTransports", Transport::NumTransports);
 
   // Reuse the RDMA enum objects so aliases retain canonical names and identity.
@@ -177,7 +169,14 @@ void register_core(nb::module_& m) {
       .value("HostNoAtomic", EndpointConfig::Ib::Mode::HostNoAtomic)
       .value("Device", EndpointConfig::Ib::Mode::Device);
 
-  nb::class_<EndpointConfig::Ib>(m, "CppEndpointConfigIb")
+  nb::class_<EndpointConfig::RdmaOptions::Mrc>(m, "CppMrcOptions")
+      .def(nb::init<>())
+      .def_rw("qp_hint_enable", &EndpointConfig::RdmaOptions::Mrc::qpHintEnable)
+      .def_rw("cc_init_rate", &EndpointConfig::RdmaOptions::Mrc::ccInitRate)
+      .def_rw("cc_min_rate", &EndpointConfig::RdmaOptions::Mrc::ccMinRate)
+      .def_rw("cc_max_rate", &EndpointConfig::RdmaOptions::Mrc::ccMaxRate);
+
+  nb::class_<EndpointConfig::RdmaOptions>(m, "CppRdmaOptions")
       .def(nb::init<>())
       .def(nb::init<int, int, int, int, int, int, int, int, EndpointConfig::Ib::Mode>(), nb::arg("device_index") = -1,
            nb::arg("port") = EndpointConfig::Ib::DefaultPort,
@@ -196,7 +195,9 @@ void register_core(nb::module_& m) {
       .def_rw("max_send_wr", &EndpointConfig::Ib::maxSendWr)
       .def_rw("max_recv_wr", &EndpointConfig::Ib::maxRecvWr)
       .def_rw("max_wr_per_send", &EndpointConfig::Ib::maxWrPerSend)
-      .def_rw("mode", &EndpointConfig::Ib::mode);
+      .def_rw("mode", &EndpointConfig::Ib::mode)
+      .def_rw("mrc", &EndpointConfig::RdmaOptions::mrc);
+  m.attr("CppEndpointConfigIb") = m.attr("CppRdmaOptions");
 
   nb::class_<RegisteredMemory>(m, "CppRegisteredMemory")
       .def(nb::init<>())

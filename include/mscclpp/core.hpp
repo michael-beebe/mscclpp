@@ -229,19 +229,11 @@ enum class Transport {
   IB6 [[deprecated("Use RDMA6 instead.")]] = RDMA6,  ///< Deprecated compatibility alias for RDMA6.
   IB7 [[deprecated("Use RDMA7 instead.")]] = RDMA7,  ///< Deprecated compatibility alias for RDMA7.
   Ethernet,                                          // Ethernet transport type.
-  MRC0,                                              ///< Native MRC device 0; host write/write-with-immediate only.
-  MRC1,                                              ///< Native MRC device 1; uses the same HCA index mapping as RDMA1.
-  MRC2,                                              ///< Native MRC device 2; uses the same HCA index mapping as RDMA2.
-  MRC3,                                              ///< Native MRC device 3; uses the same HCA index mapping as RDMA3.
-  MRC4,                                              ///< Native MRC device 4; uses the same HCA index mapping as RDMA4.
-  MRC5,                                              ///< Native MRC device 5; uses the same HCA index mapping as RDMA5.
-  MRC6,                                              ///< Native MRC device 6; uses the same HCA index mapping as RDMA6.
-  MRC7,                                              ///< Native MRC device 7; uses the same HCA index mapping as RDMA7.
   NumTransports,                                     // The number of transports.
 };
 
 namespace detail {
-const size_t TransportFlagsSize = 19;
+const size_t TransportFlagsSize = 11;
 static_assert(TransportFlagsSize == static_cast<size_t>(Transport::NumTransports),
               "TransportFlagsSize must match the number of transports");
 /// Bitset for storing transport flags.
@@ -401,10 +393,22 @@ struct Device {
 
 /// Configuration for creating communication endpoints.
 struct EndpointConfig {
-  /// Verbs queue pair configuration, shared by RDMA0-RDMA7 and native MRC (MRC0-MRC7).
+  /// Queue pair configuration for RDMA0-RDMA7.
   /// Native MRC always uses host write-with-immediate signaling, even for Default or Host mode;
   /// Device mode and network atomics are unsupported. Other transports ignore these settings.
-  struct Ib {
+  struct RdmaOptions {
+    /// Native MRC queue pair hints. Ignored by IB and the MRC shim.
+    struct Mrc {
+      /// Attach topology and congestion-control hints to the QP.
+      bool qpHintEnable = false;
+      /// Initial rate per QP in provider-specific units, not bits per second.
+      int64_t ccInitRate = 0;
+      /// Connection-wide minimum rate, divided by the QP count (currently one).
+      int64_t ccMinRate = 0;
+      /// Maximum rate per QP in provider-specific units.
+      int64_t ccMaxRate = 0;
+    };
+
     /// RDMA mode for signaling, used to select between different implementations.
     enum class Mode {
       Default,       // Use the MSCCLPP_IBV_MODE environment variable (or "host" if unset).
@@ -421,7 +425,7 @@ struct EndpointConfig {
     static constexpr int DefaultMaxRecvWr = 1025;
     static constexpr int DefaultMaxWrPerSend = 64;
 
-    /// Device index. Currently ignored; use transport type (RDMA0-RDMA7 or MRC0-MRC7) to select device.
+    /// Device index. Currently ignored; use transport type (RDMA0-RDMA7) to select device.
     int deviceIndex;
     /// Port number.
     int port;
@@ -439,6 +443,8 @@ struct EndpointConfig {
     int maxWrPerSend;
     /// Signaling mode. When set to Default, uses the MSCCLPP_IBV_MODE environment variable.
     Mode mode;
+    /// Native MRC-specific hints. Rates are validated only when hints are enabled.
+    Mrc mrc;
 
     /// Constructor.
     /// @param deviceIndex Device index.
@@ -450,9 +456,10 @@ struct EndpointConfig {
     /// @param maxRecvWr Maximum outstanding receive work requests (for HostNoAtomic mode).
     /// @param maxWrPerSend Maximum work requests per send operation.
     /// @param mode Signaling mode (Default uses MSCCLPP_IBV_MODE env variable).
-    Ib(int deviceIndex = -1, int port = DefaultPort, int gidIndex = DefaultGidIndex, int maxCqSize = DefaultMaxCqSize,
-       int maxCqPollNum = DefaultMaxCqPollNum, int maxSendWr = DefaultMaxSendWr, int maxRecvWr = DefaultMaxRecvWr,
-       int maxWrPerSend = DefaultMaxWrPerSend, Mode mode = Mode::Default)
+    RdmaOptions(int deviceIndex = -1, int port = DefaultPort, int gidIndex = DefaultGidIndex,
+                int maxCqSize = DefaultMaxCqSize, int maxCqPollNum = DefaultMaxCqPollNum,
+                int maxSendWr = DefaultMaxSendWr, int maxRecvWr = DefaultMaxRecvWr,
+                int maxWrPerSend = DefaultMaxWrPerSend, Mode mode = Mode::Default)
         : deviceIndex(deviceIndex),
           port(port),
           gidIndex(gidIndex),
@@ -464,14 +471,17 @@ struct EndpointConfig {
           mode(mode) {}
   };
 
-  /// Communication transport type (e.g., CudaIpc, RDMA0-RDMA7, MRC0-MRC7, Ethernet).
+  /// Backward-compatible name for RDMA options.
+  using Ib = RdmaOptions;
+
+  /// Communication transport type (e.g., CudaIpc, RDMA0-RDMA7, Ethernet).
   Transport transport;
   /// Target device for the endpoint (GPU or CPU with optional device ID).
   Device device;
   /// Maximum number of write requests that can be queued (-1 for default).
   int maxWriteQueueSize;
-  /// Verbs options (used for Transport::RDMAx and Transport::MRCx).
-  Ib ib;
+  /// RDMA options. The member name is retained for source compatibility.
+  RdmaOptions ib;
 
   /// Constructs endpoint configuration with specified transport, device, and optional settings.
   /// @param transport Communication transport to use.
@@ -759,6 +769,7 @@ class SemaphoreStub {
   std::shared_ptr<Impl> pimpl_;
 
   friend class Semaphore;
+  friend class Host2HostSemaphore;
 };
 
 /// Semaphore used by channels for synchronization.
@@ -787,6 +798,7 @@ class Semaphore {
  protected:
   struct Impl;
   std::shared_ptr<Impl> pimpl_;
+  friend class Host2HostSemaphore;
 };
 
 /// Deprecated.
@@ -1002,10 +1014,6 @@ extern const TransportFlags NoTransports;
 
 /// A constant TransportFlags object representing all RDMA device slots.
 extern const TransportFlags AllRDMATransports;
-
-/// A constant TransportFlags object representing all native MRC transports.
-/// Native MRC requires MSCCLPP_USE_MRC and does not interoperate with IB endpoints.
-extern const TransportFlags AllMRCTransports;
 
 /// A constant TransportFlags object representing all transports.
 extern const TransportFlags AllTransports;

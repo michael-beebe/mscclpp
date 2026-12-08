@@ -13,12 +13,9 @@
 
 #include "logger.hpp"
 
-// Adding MSCCLPP_USE_MRC micro for MRC enablement.
-// Non-MRC environments will not be affected by this macro as long as VMRC_LIBIBVERBS_SO
-// environment variable is not set.
-#if (MSCCLPP_USE_MRC)
+#if defined(MSCCLPP_USE_MRC_SHIM)
 #include <set>
-#endif  // (MSCCLPP_USE_MRC)
+#endif
 
 namespace mscclpp {
 
@@ -30,7 +27,11 @@ static std::unique_ptr<void, int (*)(void*)> globalOrigIBVerbsHandle(nullptr, &:
 // the existing IB-over-shim mode, independently of the native MRC provider.
 static void* originalIBVerbsHandle() {
   if (!globalOrigIBVerbsHandle) {
+#if defined(MSCCLPP_USE_MRC_SHIM)
     const char* override = ::getenv("VMRC_LIBIBVERBS_SO");
+#else
+    const char* override = nullptr;
+#endif
     const char* names[] = {override ? override : "libibverbs.so.1", "libibverbs.so", nullptr};
     for (int i = 0; names[i]; ++i) {
       void* handle = ::dlopen(names[i], RTLD_NOW);
@@ -49,19 +50,24 @@ static void* originalIBVerbsHandle() {
 
 template <bool Native>
 void* VerbsLib<Native>::dlsym(const std::string& symbol, bool allowReturnNull) {
-  if constexpr (Native) {
+#if defined(MSCCLPP_USE_MRC)
+  constexpr bool native = true;
+#else
+  constexpr bool native = Native;
+#endif
+  if constexpr (native) {
     void* ptr = ::dlsym(originalIBVerbsHandle(), symbol.c_str());
     if (!ptr && !allowReturnNull) {
       THROW(NET, SysError, errno, "Failed to load native libibverbs symbol: ", symbol);
     }
     return ptr;
   }
-#if (MSCCLPP_USE_MRC)
+#if defined(MSCCLPP_USE_MRC_SHIM)
   static std::set<std::string> mrcSymbols = {
       "ibv_get_device_list", "ibv_get_device_name", "ibv_open_device", "ibv_close_device", "ibv_query_qp",
       "ibv_create_cq",       "ibv_destroy_cq",      "ibv_create_qp",   "ibv_modify_qp",    "ibv_destroy_qp",
   };
-#endif  // (MSCCLPP_USE_MRC)
+#endif  // (MSCCLPP_USE_MRC_SHIM)
   if (!globalIBVerbsHandle) {
     if (mscclpp::env()->ibvSo != "") {
       void* handle = ::dlopen(mscclpp::env()->ibvSo.c_str(), RTLD_NOW);
@@ -85,7 +91,7 @@ void* VerbsLib<Native>::dlsym(const std::string& symbol, bool allowReturnNull) {
       THROW(NET, SysError, errno, "Failed to open libibverbs: ", std::string(::dlerror()));
     }
   }
-#if (MSCCLPP_USE_MRC)
+#if defined(MSCCLPP_USE_MRC_SHIM)
   // In MRC mode, `VMRC_LIBIBVERBS_SO` should be set.
   char* vmrcLibibverbsSo = ::getenv("VMRC_LIBIBVERBS_SO");
   void* ptr;
@@ -95,9 +101,9 @@ void* VerbsLib<Native>::dlsym(const std::string& symbol, bool allowReturnNull) {
   } else {
     ptr = ::dlsym(globalIBVerbsHandle.get(), symbol.c_str());
   }
-#else   // !(MSCCLPP_USE_MRC)
+#else   // !(MSCCLPP_USE_MRC_SHIM)
   void* ptr = ::dlsym(globalIBVerbsHandle.get(), symbol.c_str());
-#endif  // !(MSCCLPP_USE_MRC)
+#endif  // !(MSCCLPP_USE_MRC_SHIM)
   if (!ptr && !allowReturnNull) {
     THROW(NET, SysError, errno, "Failed to load libibverbs symbol: ", symbol);
   }

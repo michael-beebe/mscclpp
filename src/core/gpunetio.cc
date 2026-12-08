@@ -13,8 +13,9 @@
 #include "endpoint.hpp"
 #include "logger.hpp"
 #include "registered_memory.hpp"
+#include "verbs_provider.hpp"
 
-#if defined(MSCCLPP_USE_CUDA) && defined(USE_IBVERBS)
+#if defined(MSCCLPP_USE_CUDA) && defined(USE_IBVERBS) && !defined(MSCCLPP_USE_MRC)
 #include <infiniband/verbs.h>
 
 #include "common/doca_gpunetio_verbs_dev.h"
@@ -26,11 +27,11 @@
       THROW(NET, Error, ErrorCode::SystemError, "DOCA GPUNetIO call failed: ", #expr, " (", status__, ")"); \
     }                                                                                                       \
   } while (0)
-#endif  // defined(MSCCLPP_USE_CUDA) && defined(USE_IBVERBS)
+#endif
 
 namespace mscclpp {
 
-#if defined(MSCCLPP_USE_CUDA) && defined(USE_IBVERBS)
+#if defined(MSCCLPP_USE_CUDA) && defined(USE_IBVERBS) && !defined(MSCCLPP_USE_MRC)
 
 GpuNetIoDevice::GpuNetIoDevice(IbCtx& ibCtx) { MSCCLPP_DOCA_THROW(doca_verbs_dev_open(ibCtx.getPd(), &dev_)); }
 
@@ -73,7 +74,7 @@ doca_verbs_mtu_size docaMtu(int mtu) {
 }  // namespace
 
 template <>
-GpuNetIoDevice& VerbsCtx<Ib>::gpuNetIoDevice() {
+GpuNetIoDevice& VerbsCtx<IbAdapter>::gpuNetIoDevice() {
   if (!gpuNetIoDevice_) gpuNetIoDevice_ = std::make_unique<GpuNetIoDevice>(*this);
   return *gpuNetIoDevice_;
 }
@@ -185,7 +186,7 @@ void GpuNetIoQp::connect(const IbQpInfo& remote) {
   deviceQp_ = devQp;
 }
 
-#else  // !defined(MSCCLPP_USE_CUDA) && defined(USE_IBVERBS)
+#else
 
 GpuNetIoDevice::GpuNetIoDevice(IbCtx&) {}
 
@@ -200,7 +201,7 @@ GpuNetIoQp::~GpuNetIoQp() = default;
 
 void GpuNetIoQp::connect(const IbQpInfo&) {}
 
-#endif  // !defined(MSCCLPP_USE_CUDA) && defined(USE_IBVERBS)
+#endif
 
 GpuNetIoConnection::GpuNetIoConnection(std::shared_ptr<Context> context, const Endpoint& localEndpoint,
                                        const Endpoint& remoteEndpoint)

@@ -158,7 +158,12 @@ shim, for a meaningful comparison.
 
 MSCCL++ supports execution over **Multi-path Reliable Connection (MRC)**, which enables the use of multiple network paths to improve bandwidth utilization and resilience.
 
-To enable MRC support, you must configure both the **build-time** and **runtime** environments as described below.
+For native MRC, build with `MSCCLPP_USE_MRC=ON` and the MRC SDK installed.
+See the [native MRC guide](guide/mrc.md) for per-endpoint hints and limitations.
+Both native MRC and the shim use `RDMA0`-`RDMA7`.
+
+The following instructions describe the legacy shim path. Native MRC and shim
+mode are mutually exclusive.
 
 ---
 
@@ -176,7 +181,7 @@ MSCCL++ relies on a custom verbs shim library that intercepts standard `libibver
 Enable MRC support during the build by adding the following CMake option:
 
 ```bash
--DMSCCLPP_USE_MRC=ON
+-DMSCCLPP_USE_MRC_SHIM=ON
 ```
 
 This configures MSCCL++ to use the MRC-enabled verbs layer at runtime.

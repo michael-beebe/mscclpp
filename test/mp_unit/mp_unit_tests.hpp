@@ -13,8 +13,8 @@
 #include <variant>
 
 #include "../framework.hpp"
-#include "ib.hpp"
 #include "utils_internal.hpp"
+#include "verbs.hpp"
 
 // Skip the current test if IBVerbs is not available in this build
 #if defined(USE_IBVERBS)

@@ -105,8 +105,11 @@ Owner exerciseOwnerMoves(Owner source) {
 // Metadata-only connection. Counters use real GPU allocations; no transport success is simulated.
 class MetadataConnection : public mscclpp::BaseConnection {
  public:
-  MetadataConnection(std::shared_ptr<mscclpp::Context> context, const mscclpp::Endpoint& endpoint, bool device)
-      : BaseConnection(std::move(context), endpoint), device_(device) {}
+  MetadataConnection(std::shared_ptr<mscclpp::Context> context, const mscclpp::Endpoint& endpoint, bool device,
+                     std::shared_ptr<std::weak_ptr<uint64_t>> token = {})
+      : BaseConnection(std::move(context), endpoint), device_(device), token_(std::move(token)) {}
+  bool isSignalForwarding() const override { return token_ != nullptr; }
+  void startSignalForwarding(std::shared_ptr<uint64_t> token) override { *token_ = token; }
   bool isDeviceBackend() const override { return device_; }
   mscclpp::DeviceMemoryHandle getDeviceMemoryInfo(const mscclpp::RegisteredMemory& memory) const override {
     BaseConnection::getImpl(memory);  // Exercise the real empty-registration check.
@@ -124,6 +127,7 @@ class MetadataConnection : public mscclpp::BaseConnection {
     THROW(mscclpp::CONN, mscclpp::Error, mscclpp::ErrorCode::InvalidUsage, "metadata-only connection");
   }
   bool device_;
+  std::shared_ptr<std::weak_ptr<uint64_t>> token_;
 };
 }  // namespace
 
@@ -145,6 +149,24 @@ class SemaphoreValidationTest : public mscclpp::test::TestCase {
   }
   std::shared_ptr<mscclpp::Context> context;
 };
+
+TEST(SemaphoreValidationTest, HostForwardingReceivesOwningToken) {
+  auto endpoint = context->createEndpoint({mscclpp::Transport::Unknown, mscclpp::DeviceType::CPU});
+  auto token = std::make_shared<std::weak_ptr<uint64_t>>();
+  mscclpp::Connection connection;
+  mscclpp::BaseConnection::getImpl(connection) = std::make_shared<MetadataConnection>(context, endpoint, false, token);
+  {
+    mscclpp::SemaphoreStub stub(connection);
+    auto remote = mscclpp::SemaphoreStub::deserialize(stub.serialize());
+    mscclpp::Semaphore raw(stub, remote);
+    {
+      mscclpp::Host2HostSemaphore semaphore(raw);
+      EXPECT_FALSE(token->expired());
+    }
+    EXPECT_FALSE(token->expired());
+  }
+  EXPECT_TRUE(token->expired());
+}
 
 TEST(SemaphoreValidationTest, PortAdmission) {
   auto cpu = makeSemaphore({mscclpp::DeviceType::CPU, 0}, true);

@@ -257,6 +257,51 @@ TEST(CommunicatorTest, BasicWrite) {
   communicator->bootstrap()->barrier();
 }
 
+TEST(CommunicatorTest, RdmaWritesUnalignedGpuSubregions) {
+#if defined(USE_IBVERBS)
+  if (gEnv->rank >= numRanksToUse) return;
+  if (numRanksToUse < 2) SKIP_TEST() << "Requires at least two ranks";
+  connectMesh(false, true, false);
+  constexpr size_t sourceBase = 13;
+  constexpr size_t targetBase = 1024 + 29;
+  constexpr size_t regionSize = 256;
+  constexpr size_t sourceOffset = 7;
+  constexpr size_t targetOffset = 11;
+  constexpr size_t writeSize = 129;
+  constexpr unsigned char guard = 0xa7;
+  auto pattern = [](int rank, size_t index) { return static_cast<unsigned char>((rank * 43 + index * 7) % 251); };
+  std::vector<unsigned char> host(4096, guard);
+  for (size_t i = 0; i < regionSize; ++i) host[sourceBase + i] = pattern(gEnv->rank, i);
+  auto buffer = mscclpp::detail::gpuCallocShared<unsigned char>(host.size());
+  mscclpp::gpuMemcpy(buffer.get(), host.data(), host.size(), cudaMemcpyHostToDevice);
+  auto source = communicator->registerMemory(buffer.get() + sourceBase, regionSize, ibTransport);
+  mscclpp::RegisteredMemory target;
+  std::unordered_map<int, mscclpp::RegisteredMemory> remoteTargets;
+  std::vector<int> peers;
+  for (int peer = 0; peer < numRanksToUse; ++peer) {
+    if (peer != gEnv->rank) peers.push_back(peer);
+  }
+  registerMemoryPairs(buffer.get() + targetBase, regionSize, ibTransport, 71, peers, target, remoteTargets);
+  const int destination = (gEnv->rank + 1) % numRanksToUse;
+  auto& connection = cpuConnections.at(destination);
+  connection.write(remoteTargets.at(destination), targetOffset, source, sourceOffset, writeSize);
+  connection.flush();
+  communicator->bootstrap()->barrier();
+  mscclpp::gpuMemcpy(host.data(), buffer.get(), host.size(), cudaMemcpyDeviceToHost);
+  const int sender = (gEnv->rank + numRanksToUse - 1) % numRanksToUse;
+  for (size_t i = 0; i < host.size(); ++i) {
+    unsigned char expected = guard;
+    if (i >= sourceBase && i < sourceBase + regionSize) expected = pattern(gEnv->rank, i - sourceBase);
+    if (i >= targetBase + targetOffset && i < targetBase + targetOffset + writeSize) {
+      expected = pattern(sender, sourceOffset + i - targetBase - targetOffset);
+    }
+    ASSERT_EQ(host[i], expected);
+  }
+#else
+  SKIP_TEST() << "Requires RDMA support";
+#endif
+}
+
 __global__ void kernelWaitSemaphores(mscclpp::Host2DeviceSemaphore::DeviceHandle* deviceSemaphores, int rank,
                                      int worldSize) {
   int tid = threadIdx.x;
